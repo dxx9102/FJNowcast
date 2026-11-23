@@ -31,6 +31,21 @@ def test_manifest_reorders_exact_channels() -> None:
     assert reordered.shape[1] == 78
 
 
+def test_manifest_preserves_atmosphere_names_that_overlap_local_channels() -> None:
+    atmosphere = [f"atmosphere_{index:02d}" for index in range(66)] + ["t2m", "u10m", "v10m", "tp"]
+    names = atmosphere + list(LOCAL_CHANNELS)
+    manifest = inspect_sample_channels(names)
+    assert manifest.channels == tuple(atmosphere)
+
+    values = torch.arange(78).reshape(1, 78, 1, 1)
+    reordered = manifest.reorder(values, names)
+    assert reordered[0, 66, 0, 0].item() == 66
+    assert reordered[0, 70, 0, 0].item() == 70
+
+    with pytest.raises(ValueError, match="place the eight local channels"):
+        inspect_sample_channels(atmosphere + list(reversed(LOCAL_CHANNELS)))
+
+
 def test_normalization_masks_nonfinite_and_roundtrips_local() -> None:
     values = torch.tensor([[[[293.404083, float("nan")]], [[76.365128, float("inf")]], [[0.0, 1.0]], [[0.0, 1.0]], [[0.0, 2.0]], [[0.0, 2.0]], [[0.0, 2.0]], [[0.0, 2.0]]]])
     normalizer = LocalNormalizer()

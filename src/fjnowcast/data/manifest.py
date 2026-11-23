@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter, defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,11 +14,11 @@ import torch
 LOCAL_CHANNELS: tuple[str, ...] = ("t2m", "q2m", "u10m", "v10m", "ws", "gs", "cr", "tp")
 
 
-def _normalise_names(names: Sequence[Any]) -> tuple[str, ...]:
+def _normalise_names(names: Sequence[Any], *, unique: bool = True) -> tuple[str, ...]:
     result = tuple(item.decode() if isinstance(item, bytes) else str(item) for item in names)
     if any(not item for item in result):
         raise ValueError("channel names must be non-empty strings")
-    if len(set(result)) != len(result):
+    if unique and len(set(result)) != len(result):
         raise ValueError(f"duplicate channel names: {result}")
     return result
 
@@ -35,8 +36,6 @@ class ChannelManifest:
     def __post_init__(self) -> None:
         channels = _normalise_names(self.channels)
         local = _normalise_names(self.local_channels)
-        if set(channels) & set(local):
-            raise ValueError("atmosphere manifest must not contain local channels")
         if len(channels) != 70:
             raise ValueError(f"atmosphere manifest must contain 70 channels, got {len(channels)}")
         object.__setattr__(self, "channels", channels)
@@ -49,19 +48,23 @@ class ChannelManifest:
     def validate_source(self, source_channels: Sequence[Any]) -> tuple[int, ...]:
         """Return indices that reorder an exact source set into this manifest."""
 
-        source = _normalise_names(source_channels)
-        expected = set(self.all_channels)
-        actual = set(source)
-        missing = sorted(expected - actual)
-        extra = sorted(actual - expected)
-        if missing or extra or len(source) != len(expected):
+        source = _normalise_names(source_channels, unique=False)
+        expected = self.all_channels
+        expected_counts = Counter(expected)
+        actual_counts = Counter(source)
+        missing = sorted((expected_counts - actual_counts).elements())
+        extra = sorted((actual_counts - expected_counts).elements())
+        if missing or extra:
             detail = []
             if missing:
                 detail.append(f"missing={missing}")
             if extra:
                 detail.append(f"extra={extra}")
             raise ValueError("channel manifest mismatch: " + ", ".join(detail))
-        return tuple(source.index(name) for name in self.all_channels)
+        indices: dict[str, deque[int]] = defaultdict(deque)
+        for index, name in enumerate(source):
+            indices[name].append(index)
+        return tuple(indices[name].popleft() for name in expected)
 
     def reorder(self, values: torch.Tensor, source_channels: Sequence[Any], dim: int = 1) -> torch.Tensor:
         """Reorder a tensor and drop no channels; output uses atmosphere then local order."""
@@ -118,12 +121,12 @@ class ChannelManifest:
 def _read_channel_coordinate(sample: Any, variable: str) -> tuple[str, ...]:
     if hasattr(sample, "coords") and variable in sample.coords:
         values = sample.coords[variable].values
-        return _normalise_names(values.tolist() if hasattr(values, "tolist") else values)
+        return _normalise_names(values.tolist() if hasattr(values, "tolist") else values, unique=False)
     if hasattr(sample, "variables") and variable in sample.variables:
         values = sample.variables[variable][:]
-        return _normalise_names(values.tolist() if hasattr(values, "tolist") else values)
+        return _normalise_names(values.tolist() if hasattr(values, "tolist") else values, unique=False)
     if isinstance(sample, (list, tuple)):
-        return _normalise_names(sample)
+        return _normalise_names(sample, unique=False)
     raise ValueError(f"could not find {variable!r} coordinate in sample")
 
 
@@ -165,9 +168,11 @@ def inspect_sample_channels(
     if any(name not in names for name in local):
         missing = sorted(set(local) - set(names))
         raise ValueError(f"official sample is missing local channels: {missing}")
-    atmosphere = tuple(name for name in names if name not in local)
-    if len(atmosphere) != 70:
-        raise ValueError(f"expected 70 atmosphere channels after removing local channels, got {len(atmosphere)}")
+    if len(names) != 70 + len(local):
+        raise ValueError(f"expected 78 sample channels, got {len(names)}")
+    if names[-len(local) :] != local:
+        raise ValueError("official sample must place the eight local channels after the 70 atmosphere channels")
+    atmosphere = names[:70]
     return ChannelManifest(atmosphere, version=version, source=str(sample), local_channels=local)
 
 

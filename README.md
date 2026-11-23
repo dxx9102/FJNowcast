@@ -12,7 +12,7 @@ nowcasting* 的工程复现骨架。仓库包含阶段 1--4 的工程组件和 t
 
 | 阶段/工作项 | 状态 | 说明 |
 | --- | --- | --- |
-| 阶段 1：数据与工程基础 | 工程组件已实现 | `NowcastBatch`、manifest 严格校验、归一化/mask、合成 store、标准 Zarr lazy loader、确定性索引和 ONNX 静态场提取 |
+| 阶段 1：数据与工程基础 | 工程组件已实现 | `NowcastBatch`、基于官方样例的 70+8 通道 manifest、归一化/mask、合成 store、标准 Zarr lazy loader、确定性索引和 ONNX 静态场提取 |
 | 阶段 2：模型与 ONNX 工具 | tiny 工程冒烟 | TSP、时间编码、AdaLN/SwiGLU attention、四阶段头、ASF、TP aux head、full/tiny 配置；full GPU 和官方数值对齐未完成 |
 | 阶段 3：损失与训练 | tiny/合成工程冒烟 | 六项损失、Balanced L1 EMA/DDP sync、精度/累积/调度、原子 checkpoint 和 RNG 恢复；完整真实数据训练与 GPU 恢复未验证 |
 | 阶段 4：滚动与评估 | 合成工程验证 | 1/6/12 步滚动、CSI/POD/FAR/BIAS、FSS、PSD、站点 mask 接口和评估 CLI；官方 ONNX 数值对齐未完成 |
@@ -90,19 +90,25 @@ output = model(history, step, hour, doy, return_aux=False)
 ## 数据限制与复现边界
 
 论文模型接收 70 个大气通道和 8 个局地通道，历史为连续三帧，最长滚动 12 小时。
-通道 manifest 必须从官方样例 `channel` 坐标读取；缺失、重复、额外通道或错误顺序
-都会报错。局地归一化使用发布 initializer 中记录的统计量；大气 TP 使用
+仓库已从 `references/FuXi_Nowcast_model/running_code/sample_data/input.nc` 生成
+`configs/data/atmosphere_manifest.json`。该样例的 `data` 变量维度为
+`(time=9, channel=78, lat=768, lon=768)`：前 70 个通道是大气输入，后 8 个依次为
+`t2m,q2m,u10m,v10m,ws,gs,cr,tp`。大气通道中的 `t2m`、`u10m`、`v10m` 和 `tp` 与局地
+通道同名；它们由位置和出现次数区分，不能按名称全局删除或去重。缺失、额外通道、错误顺序
+或错误的同名变量次数都会报错。局地归一化使用发布 initializer 中记录的统计量；大气 TP 使用
 `log1p(max(x,0))` 后再 z-score。非有限值归零，同时保留显式有效 mask。
 
-`configs/data/atmosphere_manifest.json` 是有意保留的模板，不包含猜测的 70 个通道名。
-准备真实数据时，从官方样例调用 `inspect_sample_channels(sample_path)` 并保存返回的
-manifest；`configs/data/default.yaml` 中的大气 mean/std 路径也必须显式指向解压后的
-归档文件，默认值为 `null`，不会指向不存在的路径。
+同目录中的 `mean_era5.nc` 与 `std_era5.nc` 均含 78 个 `channel` 坐标，已确认顺序与
+`input.nc` 一致。它们可作为数据准备阶段的大气统计量来源；当前
+`configs/data/default.yaml` 仍保留 `null` 路径，避免默认配置依赖被 Git 忽略的
+`references/` 目录。样例仅提供 9 个时间步且不是标准 Zarr 训练数据集，不能直接用于完整训练。
 
 ```python
 from fjnowcast.data import inspect_sample_channels
 
-manifest = inspect_sample_channels("path/to/official/input.nc")
+manifest = inspect_sample_channels(
+    "references/FuXi_Nowcast_model/running_code/sample_data/input.nc"
+)
 manifest.save("configs/data/atmosphere_manifest.json")
 ```
 
