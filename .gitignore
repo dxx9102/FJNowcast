@@ -222,3 +222,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Experiment outputs and local data stores. Keep references/ above read-only.
+outputs/
+*.zarr/
+*.npz
+*.pt
+*.pth
+*.onnx.json

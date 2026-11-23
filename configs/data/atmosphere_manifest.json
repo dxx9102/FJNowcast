@@ -1,0 +1,7 @@
+{
+  "version": "1.0",
+  "source": "template; generate from an official sample channel coordinate",
+  "template": true,
+  "channels": null,
+  "removed_local_channels": ["t2m", "q2m", "u10m", "v10m", "ws", "gs", "cr", "tp"]
+}

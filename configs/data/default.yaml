@@ -1,0 +1,27 @@
+schema_version: "1.0"
+grid:
+  height: 768
+  width: 768
+  resolution_degree: 0.01
+  lat_min: 29.01
+  lat_max: 36.68
+  lon_min: 114.67
+  lon_max: 122.34
+channels:
+  local: [t2m, q2m, u10m, v10m, ws, gs, cr, tp]
+  atmosphere_manifest: configs/data/atmosphere_manifest.json
+normalization:
+  # Supply extracted archive paths explicitly for real-data preparation.  The
+  # repository does not assume that the read-only references archive is present.
+  atmosphere_mean: null
+  atmosphere_std: null
+  local:
+    mean: [293.404083, 76.365128, -0.301362, 0.219227, 0.0, 0.0, 0.0, 0.0]
+    scale: [8.574564, 19.009989, 1.935705, 2.652941, 35.0, 40.0, 70.0, 100.0]
+sample_filter:
+  mode: paper_like
+  seed: 2026
+  target_fraction: 0.737
+paths:
+  input_store: data/standard.zarr
+  output_dir: outputs

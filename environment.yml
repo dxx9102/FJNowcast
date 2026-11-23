@@ -1,0 +1,20 @@
+name: fjnowcast
+channels:
+  - pytorch
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pip
+  - numpy>=1.24
+  - pytorch>=2.1
+  - pyyaml>=6.0
+  - pytest>=7.4
+  - pip:
+      - ruff>=0.5
+      - xarray>=2023.10
+      - zarr>=2.16
+      - dask[array]>=2023.10
+      - netCDF4>=1.6
+      - onnx>=1.14
+      - onnxruntime>=1.16
+      - -e .

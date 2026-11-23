@@ -1,96 +1,60 @@
 # FJNowcast
 
-FJNowcast 用于复现论文 **Environment-conditioned deep learning for severe
-convection nowcasting** 中提出的 FuXi-Nowcast 模型及其训练流程。项目当前处于
-“参考材料分析与复现设计”阶段：仓库内已有论文、官方推理脚本和发布的 ONNX
-权重，但**尚未实现可运行的 PyTorch 训练代码**。
+FJNowcast 是论文 *Environment-conditioned deep learning for severe convection
+nowcasting* 的工程复现骨架。仓库包含阶段 1--4 的工程组件和 tiny/合成数据冒烟：统一
+数据契约、tiny/full 同构 PyTorch 模型、六项训练损失、训练与 checkpoint 工具、滚动
+推理、阈值指标/FSS/PSD，以及只读 ONNX inspection/mapping/alignment 工具。
 
-详细的技术结论、实施阶段和验收标准见
-[训练代码复现规划](docs/REPRODUCTION_PLAN.md)。
+这不是论文科学结果复现的声明。论文使用的多年雷达、站点、HRCLDAS 和 ERA5/FuXi-2.0
+数据受限，当前仓库没有这些数据，因此阶段 5（真实数据训练和论文指标比较）未实施。
 
 ## 当前状态
 
-| 工作项 | 状态 | 说明 |
+| 阶段/工作项 | 状态 | 说明 |
 | --- | --- | --- |
-| 论文方法与训练参数整理 | 已完成 | 已整理数据、网络、损失和优化器信息 |
-| ONNX 接口与结构解析 | 已完成 | 已核对输入输出、主要层配置和静态场 |
-| 标准数据管线 | 未实现 | 等待建立统一 schema、归一化和数据适配器 |
-| PyTorch 模型 | 未实现 | 计划同时提供 full 和 tiny 两种同构配置 |
-| 训练损失 | 未实现 | 包括回归、感知、结构和 TP 分类损失 |
-| 分布式训练 | 未实现 | 目标为 DDP、BF16、梯度累积和断点恢复 |
-| 评估与 12 小时滚动 | 未实现 | 计划实现 CSI、FSS、PSD 等论文指标 |
-| ONNX 权重转换与数值对齐 | 未实现 | 目标 FP32 `atol=1e-4, rtol=1e-4` |
+| 阶段 1：数据与工程基础 | 工程组件已实现 | `NowcastBatch`、manifest 严格校验、归一化/mask、合成 store、标准 Zarr lazy loader、确定性索引和 ONNX 静态场提取 |
+| 阶段 2：模型与 ONNX 工具 | tiny 工程冒烟 | TSP、时间编码、AdaLN/SwiGLU attention、四阶段头、ASF、TP aux head、full/tiny 配置；full GPU 和官方数值对齐未完成 |
+| 阶段 3：损失与训练 | tiny/合成工程冒烟 | 六项损失、Balanced L1 EMA/DDP sync、精度/累积/调度、原子 checkpoint 和 RNG 恢复；完整真实数据训练与 GPU 恢复未验证 |
+| 阶段 4：滚动与评估 | 合成工程验证 | 1/6/12 步滚动、CSI/POD/FAR/BIAS、FSS、PSD、站点 mask 接口和评估 CLI；官方 ONNX 数值对齐未完成 |
+| 阶段 5：真实数据与科学复现 | 未实施 | 受限数据缺失，不宣称完成 |
+| 发布 ONNX full 数值对齐 | 未在本环境完成 | 采用显式 mapping spec 和严格报告，不能可靠映射时不会猜测或声称对齐 |
+| GPU/full 验证 | 未在本环境完成 | full 在 CPU 启动时明确拒绝；GPU/大内存测试属于集成测试 |
 
-状态表描述的是本仓库自身的实现进度，不代表论文作者发布物的完整性。
+## 安装
 
-## 参考材料
+项目环境按 `AGENT.md` 使用 Conda 管理，不创建 `venv`。目标环境定义在
+`environment.yml` 中：
 
-本地参考材料位于 `references/`，该目录已被 Git 忽略，不会随本仓库提交：
-
-```text
-references/
-├── s41612-026-01558-7_reference.pdf
-└── FuXi_Nowcast_model/
-    ├── model_code/
-    │   ├── inference.py
-    │   ├── model.onnx
-    │   ├── README.md
-    │   └── run.sh
-    └── running_code/
-        ├── data_util.py
-        ├── inference.py
-        ├── README.md
-        ├── requirements.txt
-        └── sample_data.tar.gz
+```powershell
+conda env create -f environment.yml
+conda activate fjnowcast
 ```
 
-- `s41612-026-01558-7_reference.pdf`：论文主文，是训练目标、数据和损失设计的
-  主要依据。
-- `model_code/model.onnx`：约 1.96 GB 的单步推理模型，是还原推理网络结构和
-  数值行为的最终依据。
-- `model_code/inference.py`：针对发布模型和样例 NetCDF 的精简滚动推理脚本。
-- `running_code/`：更通用但不完整的推理代码，仅作为接口和数据流参考。
+CPU 安装不需要 CUDA。GPU 用户应按目标驱动安装匹配的 PyTorch 和 ONNX Runtime；代码
+不会硬编码 CUDA 版本或路径。
 
-参考材料保持只读。复现代码不会直接修改论文、ONNX、样例数据或官方脚本。
+## CPU 冒烟命令
 
-## 已确认的模型接口
+下面命令使用固定种子的合成数据，不下载权重，也不代表天气预报精度：
 
-发布模型接收以下 FP32 输入：
-
-| 名称 | 形状 | 含义 |
-| --- | --- | --- |
-| `input` | `[B, 3, 78, 768, 768]` | 3 个逐小时时次，70 个大气变量和 8 个局地变量 |
-| `step` | `[B]` | 从 0 开始的滚动预报步 |
-| `hour` | `[B]` | 有效时次小时除以 24 |
-| `doy` | `[B]` | 年积日除以 365，最大截断为 365 |
-
-ONNX 实际包含两个输出：更新后的局地历史
-`[B, 3, 8, 768, 768]`，以及下一小时预报
-`[B, 1, 8, 768, 768]`。局地变量固定为：
-
-```text
-t2m, q2m, u10m, v10m, ws, gs, cr, tp
+```powershell
+python -m fjnowcast.train --config configs/train/tiny.yaml --synthetic --steps 1
+python -m fjnowcast.evaluate --config configs/eval/paper.yaml --override model=tiny --override device=cpu --synthetic --steps 1
+pytest -q
+ruff check src tests
 ```
 
-论文规模模型约有 451M 可训练参数。论文报告使用两张 A100、每卡 batch size 1、
-梯度累积 2 次训练 30,000 次迭代，耗时约 24 小时。CPU 环境只用于 tiny
-同构模型、模块单测和单步训练冒烟测试，不能承担论文规模训练。
+`configs/train/paper.yaml` 的 full 配置需要 CUDA；在 CPU 上启动会直接报告不可行，
+不会假装执行论文规模训练。默认 full 训练的 LPIPS 项还要求调用方显式注入已验证的
+冻结特征网络/权重，不能静默使用随机 VGG。
 
-## 数据限制
+训练步数按 optimizer step 解释；例如 `gradient_accumulation: 2` 时每个 step 会执行
+两个 micro-step，调度器只前进一步。`--resume outputs/checkpoints/last.pt` 会恢复模型、
+优化器、调度器、AMP、随机数、Balanced L1 EMA 和步数计数器。
 
-论文训练使用 2019--2023 年 4--9 月的以下数据：
+## 工程接口
 
-- ERA5 的 70 个大气变量，推理时替换为相同有效时间的 FuXi-2.0 预报；
-- 雷达组合反射率；
-- 1300 余个地面站的风速和阵风；
-- HRCLDAS 的地表分析变量；
-- 静态场。
-
-其中雷达、站点和 HRCLDAS 数据受许可限制，当前仓库不包含这些多年训练数据。
-因此，在数据获得并完成来源核验以前，本项目只能验收网络结构、数据契约、合成
-数据训练和 ONNX 数值对齐，不能声称复现论文中的业务评分。
-
-计划中的标准数据接口为：
+数据标准契约是：
 
 ```text
 atmosphere(time, channel=70, lat, lon)
@@ -98,61 +62,85 @@ local(time, channel=8, lat, lon)
 static(channel=2, lat, lon)
 ```
 
-原始数据路径、区域、统计量和输出位置都将通过配置传入，代码中不会硬编码。
+局地通道顺序固定为 `t2m,q2m,u10m,v10m,ws,gs,cr,tp`。训练批次由
+`fjnowcast.data.NowcastBatch` 表示：`history [B,3,78,H,W]`、`target [B,1,8,H,W]`、
+`tp_class [B,H,W]`、三个 float32 时间条件和可广播 bool `valid_mask`。
 
-## 已知参考代码问题
+模型公共接口为：
 
-参考代码不能直接作为训练工程使用，当前已确认的问题包括：
+```python
+from fjnowcast.models import FuXiNowcast, tiny_config
 
-1. `model_code/run.sh` 和同目录 README 假定存在
-   `model_code/sample_data.tar.gz`，实际样例压缩包位于 `running_code/`。
-2. `running_code/inference.py` 调用了 `load_zarr(...)`，但同目录
-   `data_util.py` 没有定义该函数。
-3. 通用推理脚本依赖输入拆分方式来匹配 8 通道输出；若直接传入 78 通道数据，
-   其保存坐标逻辑并不成立。
-4. 发布 ONNX 只包含推理分支，不包含论文训练时使用的 11 类 TP 辅助分类头和
-   损失函数。
+model = FuXiNowcast(tiny_config())
+output = model(history, step, hour, doy, return_aux=False)
+```
 
-这些问题只在本项目文档中记录，不会通过修改 `references/` 来修补。
+模型公共接口接收物理量；局地 8 通道在模型内部归一化，大气 70 通道不会在模型边界
+重复归一化，输出的 `prediction` 和局地 `next_history` 均恢复为物理量。
+`ForecastOutput` 包含 `next_history [B,3,8,H,W]`、`prediction [B,1,8,H,W]` 和可选
+`tp_logits [B,11,H,W]`。`return_aux=False` 不执行 TP 辅助头。full 配置遵循发布 ONNX
+的 `[B,3,78,768,768]` 输入和两个推理输出形状；tiny 仅缩放容量和空间尺寸。
 
-## 预期工程入口
+`fjnowcast.onnx_tools` 只读 ONNX，能够记录 SHA-256、I/O、节点和 initializer，按显式
+名称提取数组，并对 mapping 的名称、shape、dtype 和所有未映射项做严格报告。发布图的
+实际 initializer 命名和结构未能在本环境完成可靠全量映射时，报告会保留 limitation，
+不会伪称 full 对齐完成。静态场工具使用中性名称 `static_continuous_0` 和
+`land_sea_mask`，不猜测通道 0 的物理含义。
 
-以下结构和命令属于实施目标，**当前尚不可运行**：
+## 数据限制与复现边界
+
+论文模型接收 70 个大气通道和 8 个局地通道，历史为连续三帧，最长滚动 12 小时。
+通道 manifest 必须从官方样例 `channel` 坐标读取；缺失、重复、额外通道或错误顺序
+都会报错。局地归一化使用发布 initializer 中记录的统计量；大气 TP 使用
+`log1p(max(x,0))` 后再 z-score。非有限值归零，同时保留显式有效 mask。
+
+`configs/data/atmosphere_manifest.json` 是有意保留的模板，不包含猜测的 70 个通道名。
+准备真实数据时，从官方样例调用 `inspect_sample_channels(sample_path)` 并保存返回的
+manifest；`configs/data/default.yaml` 中的大气 mean/std 路径也必须显式指向解压后的
+归档文件，默认值为 `null`，不会指向不存在的路径。
+
+```python
+from fjnowcast.data import inspect_sample_channels
+
+manifest = inspect_sample_channels("path/to/official/input.nc")
+manifest.save("configs/data/atmosphere_manifest.json")
+```
+
+滚动接口第一次直接使用完整的 `[B,3,78,H,W]` 历史；后续每一步把对应的未来大气引导
+帧与预测局地帧拼接。`atmosphere` 参数必须提供从 `start_time + 1h` 开始的至少
+`steps` 帧序列；不足时立即报错，返回的 `final_history` 使用最后一帧未来大气和最后
+一次预测组成完整的 78 通道历史，不静默 carry-forward。
+
+标准 Zarr 训练路径只读取一个窗口所需的动态帧。它严格校验
+`atmosphere(time,70,lat,lon)`、`local(time,8,lat,lon)` 和 `static(2,lat,lon)`，按
+manifest 重排大气通道，并在训练启动时把 finite 的 static 字段复制到未包装模型的
+`const` buffer（DDP 包装前）。static 源中的非有限值按显式 loader 策略替换为零，
+同时保留 `static_valid_mask`；大气/局地动态非有限值也会进入 `valid_mask`。
+
+合成数据只用于契约、梯度、checkpoint、时间条件和评估工具验证。它不用于论文业务
+评分、科学结论或精度声明。`references/` 是外部只读材料并保持 Git 忽略；本项目不会
+修改论文、ONNX、样例数据或官方脚本。
+
+## 目录
 
 ```text
-configs/                  # full、tiny、数据和训练配置
-src/fjnowcast/data/       # schema、归一化、样本和来源适配器
-src/fjnowcast/models/     # TSP、Swin/AdaLN、ASF 和预测头
-src/fjnowcast/losses/     # 六项训练损失
-src/fjnowcast/train.py    # DDP/BF16 训练入口
-src/fjnowcast/evaluate.py # 滚动推理和论文指标
-tests/                    # CPU 单元测试与冒烟测试
+configs/                  # data、model、train、eval YAML
+src/fjnowcast/data/       # schema、manifest、normalization、synthetic、static
+src/fjnowcast/models/     # TSP、AdaLN/SwiGLU、ASF、FuXiNowcast
+src/fjnowcast/losses/     # 六项损失和 Balanced L1 EMA
+src/fjnowcast/train.py    # 训练 CLI
+src/fjnowcast/evaluate.py # 合成评估 CLI
+src/fjnowcast/rollout.py  # 1/6/12 步滚动
+src/fjnowcast/onnx_tools.py
+tests/                    # CPU 单测和 tiny 集成冒烟
 ```
 
-```powershell
-# 实现完成后的预期形式，不是当前可用命令
-python -m fjnowcast.train --config configs/train/paper.yaml
-python -m fjnowcast.train --config configs/train/tiny.yaml
-python -m fjnowcast.evaluate --config configs/eval/paper.yaml
-```
+## 参考与许可
 
-## 复现原则
-
-- 论文主文与 ONNX 冲突时，推理网络和数值行为以发布 ONNX 为准。
-- 训练专用分支和损失以论文为准；主文未公开的参数使用可配置的项目默认值。
-- 每项结论标注为“论文事实”“ONNX 事实”或“项目默认值”，不把反推结果当作
-  作者声明。
-- 所有自动化测试必须可在 CPU 上运行；完整模型 GPU 测试显式检查运行条件。
-- 合成数据只用于工程验证，不用于天气预报结论或论文精度声明。
-
-## 引用与许可
-
-- 论文：*Environment-conditioned deep learning for severe convection
-  nowcasting*, npj Climate and Atmospheric Science (2026),
-  [DOI: 10.1038/s41612-026-01558-7](https://doi.org/10.1038/s41612-026-01558-7)。
+- 论文：*Environment-conditioned deep learning for severe convection nowcasting*, npj
+  Climate and Atmospheric Science (2026), [DOI](https://doi.org/10.1038/s41612-026-01558-7)。
 - 作者发布物：Zhu, Z., *FuXi-Nowcast* (2026),
-  [Zenodo: 10.5281/zenodo.19911638](https://doi.org/10.5281/zenodo.19911638)。
+  [Zenodo](https://doi.org/10.5281/zenodo.19911638)。
 
-论文正文标注为 CC BY-NC-ND 4.0。代码、模型和数据是否允许复制、修改、再分发
-或商用，应分别以其发布页面和数据提供方的许可为准；不要默认论文许可自动覆盖
-模型、代码或受限气象数据。
+论文正文标注为 CC BY-NC-ND 4.0。代码、模型和受限气象数据的复制、修改、再分发和商用
+权限分别以其发布页面和数据提供方许可为准。

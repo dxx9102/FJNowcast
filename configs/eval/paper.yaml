@@ -1,0 +1,14 @@
+model: full
+device: auto
+steps: 12
+thresholds:
+  cr: [30.0, 40.0, 50.0]
+  gs: [10.8, 13.9, 17.2]
+  tp: [1.0, 20.0, 50.0]
+fss_windows: [5, 11, 21, 41]
+psd:
+  variable: cr
+  lead: 0
+onnx_alignment: auto
+paths:
+  output_dir: outputs/evaluation

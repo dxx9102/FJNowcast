@@ -1,0 +1,14 @@
+name: tiny
+input_size: 64
+history_frames: 3
+input_channels: 78
+output_channels: 8
+patch_size: 8
+embed_dim: 128
+stages: 4
+blocks_per_stage: 1
+attention_heads: 4
+head_dim: 32
+swiglu_hidden_dim: 256
+tsp_kernel: 15
+tp_classes: 11
