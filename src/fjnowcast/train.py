@@ -24,7 +24,17 @@ from fjnowcast.checkpoint import (
 from fjnowcast.config import load_yaml_config
 from fjnowcast.data.manifest import ChannelManifest
 from fjnowcast.data.normalization import AtmosphereNormalizer
-from fjnowcast.data.sampling import WindowSampler, select_training_step
+from fjnowcast.data.sampling import (
+    SampleIndex,
+    WindowSampler,
+    build_sample_index_from_flags,
+    build_sample_index_from_frame_reader,
+    frame_indices_for_rank,
+    reassemble_frame_flags,
+    scan_frame_flags,
+    select_training_step,
+    window_flags_from_frame_flags,
+)
 from fjnowcast.data.synthetic import make_synthetic_store, sample_synthetic_batch
 from fjnowcast.data.zarr import StandardZarrStore, ZarrNowcastDataset, collate_nowcast_batches
 from fjnowcast.losses.balanced import BalancedL1EMA
@@ -184,6 +194,103 @@ def _atmosphere_normalizer(
     return AtmosphereNormalizer(mean_value, scale_value, manifest.channels)
 
 
+def _configured_grid_coordinates(grid: Mapping[str, object], axis: str, length: int) -> tuple[float, ...]:
+    """Expand the boundary/resolution grid contract into exact expected coordinates."""
+
+    required = (f"{axis}_min", f"{axis}_max", f"{axis}_order", "resolution_degree")
+    missing = [name for name in required if name not in grid]
+    if missing:
+        raise ValueError(f"data.grid is missing required fields: {missing}")
+    lower = float(grid[f"{axis}_min"])
+    upper = float(grid[f"{axis}_max"])
+    resolution = float(grid["resolution_degree"])
+    if resolution <= 0 or upper < lower:
+        raise ValueError(f"data.grid {axis} bounds must be increasing with positive resolution")
+    order = str(grid[f"{axis}_order"]).lower()
+    if order not in {"ascending", "descending"}:
+        raise ValueError(f"data.grid {axis}_order must be 'ascending' or 'descending'")
+    count = (upper - lower) / resolution
+    intervals = round(count)
+    if intervals < 1 or abs(count - intervals) > 1.0e-5 or intervals + 1 != length:
+        raise ValueError(
+            f"data.grid {axis} range/resolution implies {intervals + 1} points, expected store dimension {length}"
+        )
+    if order == "ascending":
+        return tuple(lower + index * resolution for index in range(length))
+    return tuple(upper - index * resolution for index in range(length))
+
+
+def _sample_source_fingerprint(
+    manifest_hash: str,
+    store: StandardZarrStore,
+    sample_ids: Sequence[str],
+) -> str:
+    """Return a stable fingerprint for the source used to build a sample index."""
+
+    payload = {
+        "manifest_hash": manifest_hash,
+        "sample_ids": list(sample_ids),
+        "time": [value.isoformat() for value in store.time],
+        "metadata": {
+            name: store.metadata.get(name)
+            for name in ("source", "conversion_version", "interpolation_method", "time_range", "spatial_range")
+        },
+        "shape": [store.time_length, *store.spatial_shape],
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _sample_index_from_envelope(envelope: object) -> SampleIndex:
+    """Decode a rank-zero sample-index result, including synchronized errors."""
+
+    if not isinstance(envelope, Mapping) or not bool(envelope.get("ok", False)):
+        detail = envelope.get("error", "unknown sample-index error") if isinstance(envelope, Mapping) else envelope
+        raise RuntimeError(f"rank zero sample index construction failed: {detail}")
+    data = envelope.get("index")
+    if not isinstance(data, Mapping):
+        raise RuntimeError("rank zero broadcast an invalid sample index envelope")
+    return SampleIndex(
+        sample_ids=tuple(str(item) for item in data["sample_ids"]),
+        mode=str(data["mode"]),
+        seed=int(data["seed"]),
+        target_fraction=float(data["target_fraction"]),
+        input_manifest_hash=str(data["input_manifest_hash"]),
+    )
+
+
+def aggregate_validation_metrics(values: Sequence[float | None]) -> float | None:
+    """Return the mean of finite rank metrics, or ``None`` when all are invalid."""
+
+    finite = [float(value) for value in values if value is not None and torch.isfinite(torch.tensor(value))]
+    return sum(finite) / len(finite) if finite else None
+
+
+def validation_metric_improved(
+    validation_metric: float | None, best_metric: float | None, monitor_mode: str
+) -> bool:
+    """Compare metrics only on validation steps that produced a value."""
+
+    if validation_metric is None:
+        return False
+    if best_metric is None:
+        return True
+    return validation_metric < best_metric if monitor_mode == "min" else validation_metric > best_metric
+
+
+def _distributed_validation_metric(value: float | None, device: torch.device) -> float | None:
+    """Aggregate the validation metric before any rank decides to checkpoint."""
+
+    finite = value is not None and bool(torch.isfinite(torch.tensor(value)))
+    reduced = torch.tensor(
+        (float(value) if finite else 0.0, 1.0 if finite else 0.0),
+        dtype=torch.float64,
+        device=device,
+    )
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.all_reduce(reduced, op=torch.distributed.ReduceOp.SUM)
+    return float(reduced[0] / reduced[1]) if float(reduced[1]) else None
+
+
 def _real_data(config: Mapping[str, object], *, config_path: Path) -> tuple[ZarrNowcastDataset, WindowSampler, str, ChannelManifest]:
     data_config, data_path = _data_config(config, config_path=config_path)
     manifest_hash, manifest, _ = _manifest_metadata(config, config_path=config_path)
@@ -200,13 +307,168 @@ def _real_data(config: Mapping[str, object], *, config_path: Path) -> tuple[Zarr
     grid = data_config.get("grid", {})
     if not isinstance(grid, Mapping):
         raise TypeError("data.grid must be a mapping")
-    expected_lat = grid.get("lat")
-    expected_lon = grid.get("lon")
+    expected_lat = _configured_grid_coordinates(grid, "lat", int(grid.get("height", 0)))
+    expected_lon = _configured_grid_coordinates(grid, "lon", int(grid.get("width", 0)))
     store = StandardZarrStore(store_path, manifest, expected_lat=expected_lat, expected_lon=expected_lon)
     normalizer = _atmosphere_normalizer(data_config, manifest=manifest, config_path=base_path)
-    dataset = ZarrNowcastDataset(store, atmosphere_normalizer=normalizer, seed=int(config.get("seed", 2026)))
+    seed = int(config.get("seed", 2026))
+    dataset = ZarrNowcastDataset(store, atmosphere_normalizer=normalizer, seed=seed)
     rank = int(os.environ.get("RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    sample_filter = data_config.get("sample_filter", {})
+    if not isinstance(sample_filter, Mapping):
+        raise TypeError("data.sample_filter must be a mapping")
+    mode = str(sample_filter.get("mode", "none")).lower()
+    filter_seed = int(sample_filter.get("seed", seed))
+    target_fraction = float(sample_filter.get("target_fraction", 0.737))
+    sample_ids = tuple(str(index) for index in dataset.window_starts)
+    sample_id_set = set(sample_ids)
+    index_path = sample_filter.get("index_path")
+    if index_path is not None:
+        index_file = _resolve_path(index_path, config_path=base_path)
+    else:
+        index_file = None
+    source_fingerprint = _sample_source_fingerprint(manifest_hash, store, sample_ids)
+    expected_filter_hash = hashlib.sha256(source_fingerprint.encode()).hexdigest()
+    distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+    sample_index: SampleIndex | None = None
+
+    def validate_sample_index(loaded: SampleIndex) -> SampleIndex:
+        if (
+            loaded.mode != mode
+            or loaded.seed != filter_seed
+            or loaded.target_fraction != target_fraction
+            or loaded.input_manifest_hash != expected_filter_hash
+            or any(item not in sample_id_set for item in loaded.sample_ids)
+            or len(set(loaded.sample_ids)) != len(loaded.sample_ids)
+        ):
+            raise ValueError("persisted sample index does not match the configured input store/filter")
+        return loaded
+
+    def load_or_build_sample_index() -> SampleIndex:
+        if index_file is not None and index_file.is_file():
+            return validate_sample_index(SampleIndex.load(index_file))
+
+        built = build_sample_index_from_frame_reader(
+            sample_ids,
+            lambda index: torch.as_tensor(store.local[int(index)], dtype=torch.float32),
+            frame_count=store.time_length,
+            window_length=15,
+            mode=mode,
+            seed=filter_seed,
+            target_fraction=target_fraction,
+            input_manifest=source_fingerprint,
+        )
+        if index_file is not None:
+            built.save(index_file)
+        return built
+
+    if distributed:
+        cache_probe: list[object] = [None]
+        if rank == 0:
+            cache_probe[0] = index_file is not None and index_file.is_file()
+        torch.distributed.broadcast_object_list(cache_probe, src=0)
+        has_cache = bool(cache_probe[0])
+        if has_cache:
+            # A valid cache avoids touching the large local array on any rank.
+            envelope: dict[str, object] = {"ok": False, "error": "rank zero did not load the sample index"}
+            if rank == 0:
+                try:
+                    loaded = validate_sample_index(SampleIndex.load(index_file))  # type: ignore[arg-type]
+                    envelope = {"ok": True, "index": loaded.to_dict()}
+                except Exception as exc:
+                    envelope = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            payload = [envelope]
+            torch.distributed.broadcast_object_list(payload, src=0)
+            sample_index = _sample_index_from_envelope(payload[0])
+        elif mode == "none":
+            # No weather scan is needed for an explicit unfiltered index, but
+            # all ranks still enter the same final broadcast.
+            envelope = {"ok": False, "error": "rank zero did not build a sample index"}
+            if rank == 0:
+                try:
+                    built = build_sample_index_from_flags(
+                        sample_ids,
+                        (),
+                        mode=mode,
+                        seed=filter_seed,
+                        target_fraction=target_fraction,
+                        input_manifest=source_fingerprint,
+                    )
+                    if index_file is not None:
+                        built.save(index_file)
+                    envelope = {"ok": True, "index": built.to_dict()}
+                except Exception as exc:
+                    envelope = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            payload = [envelope]
+            torch.distributed.broadcast_object_list(payload, src=0)
+            sample_index = _sample_index_from_envelope(payload[0])
+        else:
+            local_result: dict[str, object] = {"ok": True, "flags": {}}
+            try:
+                local_indices = frame_indices_for_rank(store.time_length, rank, world_size)
+                local_result["flags"] = scan_frame_flags(
+                    store.time_length,
+                    lambda index: torch.as_tensor(store.local[int(index)], dtype=torch.float32),
+                    local_indices,
+                )
+            except Exception as exc:
+                # Even a failed local read must enter all_gather_object so the
+                # other ranks can leave the collective together.
+                local_result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            gathered: list[object] = [None] * world_size
+            torch.distributed.all_gather_object(gathered, local_result)
+            envelope = {"ok": False, "error": "rank zero did not build a sample index"}
+            if rank == 0:
+                errors = [
+                    str(item.get("error", "unknown frame-scan error"))
+                    for item in gathered
+                    if not isinstance(item, Mapping) or not bool(item.get("ok", False))
+                ]
+                if errors:
+                    envelope = {"ok": False, "error": "; ".join(errors)}
+                else:
+                    try:
+                        frame_flags = reassemble_frame_flags(
+                            store.time_length,
+                            [item["flags"] for item in gathered if isinstance(item, Mapping)],
+                        )
+                        window_flags = window_flags_from_frame_flags(frame_flags, sample_ids, window_length=15)
+                        built = build_sample_index_from_flags(
+                            sample_ids,
+                            window_flags,
+                            mode=mode,
+                            seed=filter_seed,
+                            target_fraction=target_fraction,
+                            input_manifest=source_fingerprint,
+                        )
+                        if index_file is not None:
+                            built.save(index_file)
+                        envelope = {"ok": True, "index": built.to_dict()}
+                    except Exception as exc:
+                        envelope = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            payload = [envelope]
+            torch.distributed.broadcast_object_list(payload, src=0)
+            sample_index = _sample_index_from_envelope(payload[0])
+    else:
+        sample_index = load_or_build_sample_index()
+    if sample_index is None:
+        raise RuntimeError("sample index was not constructed")
+    if (
+        sample_index.mode != mode
+        or sample_index.seed != filter_seed
+        or sample_index.target_fraction != target_fraction
+        or sample_index.input_manifest_hash != expected_filter_hash
+        or any(item not in sample_id_set for item in sample_index.sample_ids)
+        or len(set(sample_index.sample_ids)) != len(sample_index.sample_ids)
+    ):
+        raise ValueError("sample index does not match the configured input store/filter")
+    dataset = ZarrNowcastDataset(
+        store,
+        atmosphere_normalizer=normalizer,
+        seed=seed,
+        window_starts=tuple(int(item) for item in sample_index.sample_ids),
+    )
     sampler = WindowSampler(
         len(dataset),
         seed=int(config.get("seed", 2026)),
@@ -328,6 +590,7 @@ def run_training(
     micro_step = 0
     best_metric: float | None = None
     partial_resume = False
+    rank = int(os.environ.get("RANK", "0"))
     resume_path = resume if resume is not None else config.get("resume")
     data_iterator = iter(loader) if loader is not None else None
     if resume_path:
@@ -339,11 +602,19 @@ def run_training(
             scaler=scaler,
             restore_rng=True,
             map_location=device_info.device,
+            rank=rank,
         )
         if manifest_hash is not None and checkpoint.get("manifest_hash") != manifest_hash:
             raise ValueError("checkpoint manifest hash does not match the configured input store")
-        if sampler is not None and checkpoint.get("sampler"):
-            sampler.load_state_dict(checkpoint["sampler"], manifest_hash=manifest_hash)
+        if sampler is not None:
+            sampler_states = checkpoint.get("samplers")
+            sampler_state = None
+            if isinstance(sampler_states, Mapping):
+                sampler_state = sampler_states.get(rank, sampler_states.get(str(rank)))
+            if sampler_state is None:
+                sampler_state = checkpoint.get("sampler")
+            if sampler_state:
+                sampler.load_state_dict(sampler_state, manifest_hash=manifest_hash)
             data_iterator = iter(loader)
         restore_balanced_state(criterion, checkpoint)
         optimizer_step = int(checkpoint.get("optimizer_step", 0))
@@ -375,7 +646,6 @@ def run_training(
     model.train()
     if not partial_resume:
         optimizer.zero_grad(set_to_none=True)
-    rank = int(os.environ.get("RANK", "0"))
     while optimizer_step < steps:
         values: dict[str, torch.Tensor] = {}
         while micro_step < accumulation:
@@ -412,13 +682,11 @@ def run_training(
         validation_metric: float | None = None
         if optimizer_step % validation_interval == 0:
             candidate = metrics.get("total")
-            if candidate is not None and torch.isfinite(torch.tensor(candidate)):
-                validation_metric = float(candidate)
+            validation_metric = _distributed_validation_metric(candidate, device_info.device)
+            if validation_metric is not None:
                 metrics["validation_metric"] = validation_metric
-        is_better = best_metric is None or (
-            validation_metric < best_metric if monitor_mode == "min" else validation_metric > best_metric
-        )
-        best_updated = validation_metric is not None and is_better
+        is_better = validation_metric_improved(validation_metric, best_metric, monitor_mode)
+        best_updated = is_better
         if best_updated:
             best_metric = validation_metric
         should_save = optimizer_step % interval == 0 or optimizer_step == steps

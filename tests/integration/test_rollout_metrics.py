@@ -122,6 +122,37 @@ def test_metrics_accept_batch_station_and_valid_masks() -> None:
     ) == pytest.approx(1.0)
 
 
+def test_fss_normalizes_by_valid_neighbourhood_points() -> None:
+    prediction = torch.zeros(3, 3)
+    target = torch.zeros(3, 3)
+    prediction[1, 1] = 1.0
+    target[1, 2] = 1.0
+    valid = torch.ones(3, 3, dtype=torch.bool)
+    valid[0, 0] = False
+    score = fractions_skill_score(prediction, target, 0.5, 3, valid_mask=valid)
+    numerator = 0.0
+    denominator = 0.0
+    for row in range(3):
+        for column in range(3):
+            points = [
+                (candidate_row, candidate_column)
+                for candidate_row in range(max(0, row - 1), min(3, row + 2))
+                for candidate_column in range(max(0, column - 1), min(3, column + 2))
+                if valid[candidate_row, candidate_column]
+            ]
+            if not points:
+                continue
+            predicted_fraction = sum(bool(prediction[point] >= 0.5) for point in points) / len(points)
+            target_fraction = sum(bool(target[point] >= 0.5) for point in points) / len(points)
+            numerator += (predicted_fraction - target_fraction) ** 2
+            denominator += predicted_fraction**2 + target_fraction**2
+    assert score == pytest.approx(1.0 - numerator / denominator)
+    # Invalid points must not count as empty event area or alter the score when
+    # both fields agree on every valid point.
+    assert fractions_skill_score(prediction, prediction, 0.5, 3, valid_mask=valid) == pytest.approx(1.0)
+    assert fractions_skill_score(prediction, target, 0.5, 3, valid_mask=torch.zeros_like(valid)) == 0.0
+
+
 @pytest.mark.parametrize(
     ("alignment_result", "expected_skipped"),
     [

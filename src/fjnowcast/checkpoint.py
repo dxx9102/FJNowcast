@@ -87,6 +87,24 @@ def _capture_gradients(model: torch.nn.Module) -> dict[str, torch.Tensor]:
     }
 
 
+def _unwrapped_model(model: torch.nn.Module) -> torch.nn.Module:
+    """Return the user module for both ordinary and DDP-wrapped models."""
+
+    wrapped = getattr(model, "module", None)
+    return wrapped if isinstance(wrapped, torch.nn.Module) else model
+
+
+def _collect_rank_state(value: Any) -> dict[int, Any]:
+    """Gather one rank-local object without requiring nonzero ranks to write."""
+
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return {0: value}
+    world_size = torch.distributed.get_world_size()
+    gathered: list[Any] = [None] * world_size
+    torch.distributed.all_gather_object(gathered, value)
+    return {index: item for index, item in enumerate(gathered)}
+
+
 def make_checkpoint(
     *,
     model: torch.nn.Module,
@@ -108,6 +126,11 @@ def make_checkpoint(
     """Collect every state needed to resume a deterministic training stream."""
 
     latest_metrics = dict(metrics) if metrics is not None else None
+    base_model = _unwrapped_model(model)
+    local_rng = capture_rng_state()
+    rank = torch.distributed.get_rank() if torch.distributed.is_available() and torch.distributed.is_initialized() else 0
+    rank_rng = _collect_rank_state(local_rng)
+    rank_sampler = _collect_rank_state(dict(sampler_state or {}))
     latest_metric = None
     if latest_metrics:
         candidate = latest_metrics.get("validation_metric", latest_metrics.get("total"))
@@ -115,16 +138,20 @@ def make_checkpoint(
             latest_metric = float(candidate)
     resolved_config = dict(config)
     state = {
-        "model": model.state_dict(),
-        "gradients": _capture_gradients(model),
+        "model": base_model.state_dict(),
+        "gradients": _capture_gradients(base_model),
         "optimizer": optimizer.state_dict(),
         "scheduler": scheduler.state_dict() if scheduler is not None else None,
         "scaler": scaler.state_dict() if scaler is not None else None,
         "optimizer_step": optimizer_step,
         "micro_step": micro_step,
         "epoch": epoch,
-        "sampler": dict(sampler_state or {}),
-        "rng": capture_rng_state(),
+        # Keep rank-zero aliases for older consumers, while retaining every
+        # rank's state so each worker can resume its own data/RNG stream.
+        "sampler": rank_sampler.get(0 if rank == 0 else rank, dict(sampler_state or {})),
+        "samplers": rank_sampler,
+        "rng": rank_rng.get(0 if rank == 0 else rank, local_rng),
+        "rng_by_rank": rank_rng,
         "balanced_l1": dict(balanced_state or {}),
         "config": resolved_config,
         "resolved_config": resolved_config,
@@ -180,6 +207,7 @@ def load_checkpoint(
     scheduler: Any = None,
     scaler: Any = None,
     restore_rng: bool = True,
+    rank: int | None = None,
     map_location: str | torch.device = "cpu",
     expected_manifest_hash: str | None = None,
     expected_channel_manifest: Mapping[str, Any] | None = None,
@@ -190,14 +218,21 @@ def load_checkpoint(
         state = torch.load(path, map_location=map_location, weights_only=False)
     except TypeError:  # PyTorch < 2.6 does not expose weights_only.
         state = torch.load(path, map_location=map_location)
-    model.load_state_dict(state["model"], strict=True)
+    base_model = _unwrapped_model(model)
+    model_state = dict(state["model"])
+    # Accept checkpoints written by older DDP runs, which used module.* keys.
+    if model_state and all(str(key).startswith("module.") for key in model_state):
+        model_state = {str(key)[len("module.") :]: value for key, value in model_state.items()}
+    base_model.load_state_dict(model_state, strict=True)
     if expected_manifest_hash is not None and state.get("manifest_hash") != expected_manifest_hash:
         raise ValueError("checkpoint manifest hash does not match the configured input store")
     if expected_channel_manifest is not None and state.get("channel_manifest") != dict(expected_channel_manifest):
         raise ValueError("checkpoint channel manifest does not match the configured input store")
     gradients = state.get("gradients")
     if gradients:
-        parameters = dict(model.named_parameters())
+        if gradients and all(str(key).startswith("module.") for key in gradients):
+            gradients = {str(key)[len("module.") :]: value for key, value in gradients.items()}
+        parameters = dict(base_model.named_parameters())
         unknown = set(gradients) - set(parameters)
         if unknown:
             raise ValueError(f"checkpoint contains gradients for unknown parameters: {sorted(unknown)[:3]}")
@@ -209,8 +244,13 @@ def load_checkpoint(
         scheduler.load_state_dict(state["scheduler"])
     if scaler is not None and state.get("scaler") is not None:
         scaler.load_state_dict(state["scaler"])
-    if restore_rng and state.get("rng"):
-        restore_rng_state(state["rng"])
+    if restore_rng:
+        rng_state: Any = state.get("rng")
+        if rank is not None and isinstance(state.get("rng_by_rank"), Mapping):
+            rank_states = state["rng_by_rank"]
+            rng_state = rank_states.get(rank, rank_states.get(str(rank), rng_state))
+        if rng_state:
+            restore_rng_state(rng_state)
     return state
 
 

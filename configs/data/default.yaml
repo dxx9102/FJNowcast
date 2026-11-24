@@ -5,8 +5,10 @@ grid:
   resolution_degree: 0.01
   lat_min: 29.01
   lat_max: 36.68
+  lat_order: descending
   lon_min: 114.67
   lon_max: 122.34
+  lon_order: ascending
 channels:
   local: [t2m, q2m, u10m, v10m, ws, gs, cr, tp]
   atmosphere_manifest: configs/data/atmosphere_manifest.json

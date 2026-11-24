@@ -109,11 +109,14 @@ def _channel_coordinate(
         # A few Zarr writers store one combined channel coordinate on the
         # root.  Split it only when the fixed local names make the operation
         # unambiguous; arbitrary extra channels still fail strict validation.
-        if len(values) == 78 and set(LOCAL_CHANNELS).issubset(values):
+        if len(values) == 78 and tuple(values[-len(LOCAL_CHANNELS) :]) == LOCAL_CHANNELS:
+            # Atmospheric variables may legitimately have names such as t2m,
+            # u10m, v10m, and tp.  The merged root coordinate is positional:
+            # first 70 atmosphere channels, followed by the eight local ones.
             if expected_length == 70:
-                return tuple(item for item in values if item not in LOCAL_CHANNELS)
+                return values[:70]
             if expected_length == 8:
-                return tuple(item for item in values if item in LOCAL_CHANNELS)
+                return values[70:]
         return None
 
     for owner in candidates:

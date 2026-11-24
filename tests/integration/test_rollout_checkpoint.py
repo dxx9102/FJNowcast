@@ -111,6 +111,39 @@ def test_tiny_one_update_and_checkpoint_restore(tmp_path) -> None:
     assert all(torch.equal(left, right) for left, right in zip(model.parameters(), restored.parameters()))
 
 
+def test_checkpoint_unwraps_ddp_module_keys_for_single_process_evaluation(tmp_path) -> None:
+    class Wrapper(torch.nn.Module):
+        def __init__(self, module: torch.nn.Module) -> None:
+            super().__init__()
+            self.module = module
+
+    source = torch.nn.Linear(3, 2)
+    wrapped = Wrapper(source)
+    optimizer = torch.optim.SGD(wrapped.parameters(), lr=0.1)
+    payload = make_checkpoint(
+        model=wrapped,
+        optimizer=optimizer,
+        scheduler=None,
+        scaler=None,
+        optimizer_step=0,
+        micro_step=0,
+        epoch=0,
+        sampler_state={"rank": 0},
+        config={},
+    )
+    assert all(not key.startswith("module.") for key in payload["model"])
+    path = tmp_path / "checkpoint.pt"
+    atomic_torch_save(payload, path)
+    restored = torch.nn.Linear(3, 2)
+    load_checkpoint(path, model=restored, map_location="cpu", restore_rng=False)
+    assert all(torch.equal(left, right) for left, right in zip(source.parameters(), restored.parameters()))
+
+    legacy = dict(payload)
+    legacy["model"] = {f"module.{key}": value for key, value in payload["model"].items()}
+    atomic_torch_save(legacy, path)
+    load_checkpoint(path, model=restored, map_location="cpu", restore_rng=False)
+
+
 def test_real_static_fields_are_copied_into_model_const() -> None:
     from fjnowcast.train import _inject_real_static
 
@@ -124,3 +157,23 @@ def test_real_static_fields_are_copied_into_model_const() -> None:
 
     _inject_real_static(model, DatasetWithStatic(), torch.device("cpu"))
     assert torch.equal(model.const[0], static.to(model.const.dtype))
+
+
+def test_validation_metric_aggregation_is_rank_order_independent() -> None:
+    from fjnowcast.train import aggregate_validation_metrics, validation_metric_improved
+
+    assert aggregate_validation_metrics([1.0, 3.0]) == pytest.approx(2.0)
+    assert aggregate_validation_metrics([None, float("nan"), 2.0]) == pytest.approx(2.0)
+    assert aggregate_validation_metrics([None, float("nan")]) is None
+    best = None
+    for metric in (1.0, None, None, 0.5):
+        if validation_metric_improved(metric, best, "min"):
+            best = metric
+    assert best == 0.5
+
+
+def test_sample_index_error_envelope_is_decoded_consistently() -> None:
+    from fjnowcast.train import _sample_index_from_envelope
+
+    with pytest.raises(RuntimeError, match="stale index"):
+        _sample_index_from_envelope({"ok": False, "error": "ValueError: stale index"})

@@ -134,21 +134,38 @@ def fractions_skill_score(
         raise ValueError("prediction and target must have matching shapes")
     if window <= 0 or window % 2 == 0:
         raise ValueError("FSS window must be a positive odd number")
-    predicted = _boolean_mask(prediction, threshold, station_mask, valid_mask).to(torch.float32)
-    observed = _boolean_mask(target, threshold, station_mask, valid_mask).to(torch.float32)
+    effective = _effective_mask(prediction, station_mask, valid_mask)
+    predicted = (prediction >= threshold).to(torch.float32)
+    observed = (target >= threshold).to(torch.float32)
     if predicted.ndim == 2:
         predicted, observed = predicted[None, None], observed[None, None]
     elif predicted.ndim == 3:
         predicted, observed = predicted[:, None], observed[:, None]
     elif predicted.ndim != 4:
         raise ValueError("FSS expects [H,W], [B,H,W], or [B,C,H,W] fields")
+    effective = effective.to(torch.float32)
+    if effective.ndim == 2:
+        effective = effective[None, None]
+    elif effective.ndim == 3:
+        effective = effective[:, None]
     padding = window // 2
-    pred_fraction = F.avg_pool2d(predicted, window, stride=1, padding=padding)
-    obs_fraction = F.avg_pool2d(observed, window, stride=1, padding=padding)
-    numerator = (pred_fraction - obs_fraction).square().sum(dtype=torch.float64)
+    # FSS fractions are event counts divided by the number of valid points in
+    # each neighbourhood. Padding is excluded, as are invalid/station-mask
+    # locations; neighbourhoods with no valid points are excluded entirely.
+    valid_count = F.avg_pool2d(effective, window, stride=1, padding=padding) * (window * window)
+    pred_events = F.avg_pool2d(predicted * effective, window, stride=1, padding=padding) * (window * window)
+    obs_events = F.avg_pool2d(observed * effective, window, stride=1, padding=padding) * (window * window)
+    pred_fraction = torch.where(
+        valid_count > 0, pred_events / valid_count.clamp_min(1.0), torch.zeros_like(pred_events)
+    )
+    obs_fraction = torch.where(
+        valid_count > 0, obs_events / valid_count.clamp_min(1.0), torch.zeros_like(obs_events)
+    )
+    neighbourhood_valid = valid_count > 0
+    numerator = ((pred_fraction - obs_fraction).square() * neighbourhood_valid).sum(dtype=torch.float64)
     denominator = (
-        pred_fraction.square().sum(dtype=torch.float64)
-        + obs_fraction.square().sum(dtype=torch.float64)
+        (pred_fraction.square() * neighbourhood_valid).sum(dtype=torch.float64)
+        + (obs_fraction.square() * neighbourhood_valid).sum(dtype=torch.float64)
     )
     reduced = _distributed_sum(torch.stack((numerator, denominator)))
     if float(reduced[1]) == 0.0:
