@@ -106,6 +106,29 @@ normalization:
 
 `configs/train/paper.yaml` 的默认值为 AdamW、`lr: 2.5e-4`、`betas: [0.9, 0.95]`、`weight_decay: 0.1`、600 步 warmup、30,000 个 optimizer step 和 2 次梯度累积。其 LPIPS 权重默认启用，因此必须将 `loss.lpips_weights` 设置为已验证的本地预训练权重路径；项目不会下载或静默使用随机 VGG 权重。
 
+### 3.1 准备 LPIPS/VGG 权重
+
+当 `loss.lpips_backend: lpips`（`paper.yaml` 的默认值）且 `loss.lpips_weight` 非零时，训练入口不会下载模型参数。它使用本地 `loss.lpips_weights` 文件严格加载完整的 LPIPS-VGG state dict；该文件必须同时包含 ImageNet 预训练 VGG 特征网络和 LPIPS 各层线性校准层的参数。仅将 torchvision 下载的裸 VGG-16 checkpoint（例如 `vgg16-397923af.pth`）填入该字段会因缺少 LPIPS 线性层参数而加载失败。
+
+在一台允许联网的机器上，先创建与训练环境兼容的 Conda 环境并安装可选依赖，然后执行：
+
+```powershell
+pip install "lpips>=0.1.4" "torchvision>=0.16"
+New-Item -ItemType Directory -Force weights | Out-Null
+python -c "import lpips, torch; model = lpips.LPIPS(net='vgg', pretrained=True, pnet_rand=False, spatial=True); torch.save(model.state_dict(), 'weights/lpips-vgg-full.pt')"
+```
+
+其中 `pnet_rand=False` 会使 torchvision 下载 ImageNet 预训练 VGG-16；未设置 `TORCH_HOME` 时，其默认缓存通常为 `%USERPROFILE%\.cache\torch\hub\checkpoints\vgg16-397923af.pth`。`lpips-vgg-full.pt` 才是需要转移到离线训练机器的完整 checkpoint。生成 checkpoint 的 `lpips` 版本应与训练环境一致，以避免 state dict 键或结构不匹配。
+
+将完整 checkpoint 放到训练机器上的任意可访问目录，并在训练配置中配置路径。相对路径按照启动训练进程时的当前工作目录解析；长期实验建议使用绝对路径：
+
+```yaml
+loss:
+  lpips_weight: 0.1
+  lpips_backend: lpips
+  lpips_weights: weights/lpips-vgg-full.pt
+```
+
 命令行可使用重复的 `--override key=value` 覆盖已有键，支持点号访问嵌套键。例如：
 
 ```powershell
