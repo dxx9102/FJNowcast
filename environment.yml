@@ -1,12 +1,16 @@
 name: fjnowcast
 channels:
   - pytorch
+  - nvidia
   - conda-forge
+
 dependencies:
   - python=3.10
   - pip
-  - numpy>=1.24
-  - pytorch>=2.1
+  - numpy>=1.24,<2          # 建议约束 numpy<2，避免潜在兼容性问题
+  - pytorch=2.5.1           # 固定 PyTorch 版本
+  - pytorch-cuda=12.4       # 锁定 CUDA 12.4
+  - cudnn=9.*               # 关键：显式锁定 cuDNN 9.x，确保与 PyTorch 2.5.1 对齐
   - pyyaml>=6.0
   - pytest>=7.4
   - pip:
@@ -17,5 +21,6 @@ dependencies:
       - netCDF4>=1.6
       - matplotlib>=3.7
       - onnx>=1.14
-      - onnxruntime>=1.16
+      # 选择基于 CUDA 12.x 和 cuDNN 9.x 的 ONNX Runtime 版本
+      - onnxruntime-gpu>=1.20,<1.24
       - -e .
