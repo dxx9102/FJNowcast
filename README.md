@@ -13,7 +13,7 @@ nowcasting* 的工程复现骨架。仓库包含阶段 1--4 的工程组件和 t
 | 阶段/工作项 | 状态 | 说明 |
 | --- | --- | --- |
 | 阶段 1：数据与工程基础 | 工程组件已实现 | `NowcastBatch`、基于官方样例的 70+8 通道 manifest、归一化/mask、合成 store、标准 Zarr lazy loader、确定性索引和 ONNX 静态场提取 |
-| 阶段 2：模型与 ONNX 工具 | tiny 工程冒烟 | TSP、时间编码、AdaLN/SwiGLU attention、四阶段头、ASF、TP aux head、full/tiny 配置；full GPU 和官方数值对齐未完成 |
+| 阶段 2：模型与 ONNX 工具 | tiny 工程冒烟 | TSP、时间编码、AdaLN/GEGLU attention、四阶段头、ASF、TP aux head、full/tiny 配置；full GPU 和官方数值对齐未完成 |
 | 阶段 3：损失与训练 | tiny/合成工程冒烟 | 六项损失、Balanced L1 EMA/DDP sync、精度/累积/调度、原子 checkpoint 和 RNG 恢复；完整真实数据训练与 GPU 恢复未验证 |
 | 阶段 4：滚动与评估 | 合成工程验证 | 1/6/12 步滚动、CSI/POD/FAR/BIAS、FSS、PSD、站点 mask 接口和评估 CLI；官方 ONNX 数值对齐未完成 |
 | 阶段 5：真实数据与科学复现 | 未实施 | 受限数据缺失，不宣称完成 |
@@ -136,7 +136,7 @@ manifest 重排大气通道，并在训练启动时把 finite 的 static 字段�
 ```text
 configs/                  # data、model、train、eval YAML
 src/fjnowcast/data/       # schema、manifest、normalization、synthetic、static
-src/fjnowcast/models/     # TSP、AdaLN/SwiGLU、ASF、FuXiNowcast
+src/fjnowcast/models/     # TSP、AdaLN/GEGLU、ASF、FuXiNowcast
 src/fjnowcast/losses/     # 六项损失和 Balanced L1 EMA
 src/fjnowcast/train.py    # 训练 CLI
 src/fjnowcast/evaluate.py # 合成评估 CLI

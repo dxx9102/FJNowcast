@@ -17,6 +17,7 @@ dependencies = [
 data = ["xarray>=2023.10", "zarr>=2.16", "dask[array]>=2023.10", "netCDF4>=1.6"]
 perceptual = ["lpips>=0.1.4", "torchvision>=0.16"]
 onnx = ["onnx>=1.14", "onnxruntime>=1.16"]
+release = ["xarray>=2023.10", "netCDF4>=1.6", "matplotlib>=3.7", "onnxruntime-gpu>=1.16"]
 dev = ["pytest>=7.4", "ruff>=0.5"]
 
 [tool.setuptools.packages.find]
@@ -26,6 +27,9 @@ where = ["src"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-ra"
+markers = [
+  "release_integration: explicit CUDA/official-sample full-model integration test",
+]
 
 [tool.ruff]
 line-length = 100

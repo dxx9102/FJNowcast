@@ -15,6 +15,7 @@ dependencies:
       - zarr>=2.16
       - dask[array]>=2023.10
       - netCDF4>=1.6
+      - matplotlib>=3.7
       - onnx>=1.14
       - onnxruntime>=1.16
       - -e .

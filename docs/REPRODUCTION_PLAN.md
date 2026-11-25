@@ -101,7 +101,7 @@ prediction:   float32[B, 1, 8, 768, 768]
 - 主干分为 4 个阶段，每阶段 6 个 block，共 24 个 Swin/AdaLN block。
 - 注意力头数为 24。Q、K、V 投影维度分别为 1008，即每头 42 维；输出再投影到
   1024 维。
-- MLP 使用 SwiGLU 结构：第一次线性层产生 `2 x 2752`，门控后再从 2752
+- MLP 使用 GEGLU 结构：第一次线性层产生 `2 x 2752`，门控使用 exact GELU，再从 2752
   投影回 1024。
 - `step/hour/doy` 分别经过正弦位置编码和 MLP，形成 1024 维时间条件；时间条件
   注入每个 block 的 AdaLN。
@@ -332,7 +332,7 @@ TP 分类头，以保持推理路径紧凑。
 | 每阶段 block 数 | 6 |
 | Attention heads | 24 |
 | Head dim | 42 |
-| SwiGLU hidden dim | 2752 |
+| GEGLU hidden dim | 2752 |
 | TSP kernel | 15 |
 | 输出通道 | 8 |
 | TP classes | 11 |
@@ -354,7 +354,7 @@ Tiny 只缩放容量，不改变模块和数据流：
 | 每阶段 block 数 | 1 |
 | Attention heads | 4 |
 | Head dim | 32 |
-| SwiGLU hidden dim | 256 |
+| GEGLU hidden dim | 256 |
 | TSP kernel | 15 |
 
 Tiny 必须在 CPU 上完成前向、反向和一次优化器更新，单项测试不超过 60 秒。
@@ -567,7 +567,7 @@ rtol = 1e-4
 - 非有限值与有效掩膜；
 - TSP 的 ONNX 阈值、严格 `>` 边界、回写到 patch input 和 `15 x 15` 局地窗口；
 - ASF 在 gate 0、0.5、1 的端点行为及 raw alpha 梯度；
-- AdaLN、SwiGLU、辅助分类头的 shape 和梯度；
+- AdaLN、GEGLU、辅助分类头的 shape 和梯度；
 - 六项损失在全干、强降水和全缺测样例上的有限性；
 - tiny 前向、反向、一次 optimizer step 和 checkpoint 恢复；
 - 1/6/12 步滚动的历史更新与时间条件。

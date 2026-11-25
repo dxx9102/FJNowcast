@@ -4,6 +4,8 @@ The names in this module intentionally mirror the public ONNX initializer names.
 In particular, attention uses four independent projections and normalization is
 affine with a weight-only parameter.  This is a little more explicit than using
 ``nn.MultiheadAttention`` or ``nn.LayerNorm`` and makes weight auditing possible.
+The feed-forward gate is the release graph's exact GELU (GEGLU), while the
+legacy ``SwiGLU`` symbol remains an alias for state-dict compatibility.
 """
 
 from __future__ import annotations
@@ -128,8 +130,13 @@ class TimeCondition(nn.Module):
         return self.step_embed(step) + self.hour_embed(hour) + self.doy_embed(doy)
 
 
-class SwiGLU(nn.Module):
-    """Weight-only SwiGLU matching ``mlp.fc1`` and ``mlp.fc2`` initializers."""
+class GEGLU(nn.Module):
+    """Weight-only GEGLU matching the released ``mlp.fc1``/``fc2`` tensors.
+
+    The published graph uses the exact (Erf-based) GELU operator for the gate.
+    Keeping the two linear layers unchanged preserves the ONNX state-dict names
+    while making the activation numerically identical to the graph.
+    """
 
     def __init__(self, embed_dim: int, hidden_dim: int) -> None:
         super().__init__()
@@ -138,7 +145,11 @@ class SwiGLU(nn.Module):
 
     def forward(self, values: torch.Tensor) -> torch.Tensor:
         content, gate = self.fc1(values).chunk(2, dim=-1)
-        return self.fc2(content * F.silu(gate))
+        return self.fc2(content * F.gelu(gate, approximate="none"))
+
+
+# Compatibility name retained for callers of the initial reconstruction pass.
+SwiGLU = GEGLU
 
 
 class WindowSelfAttention(nn.Module):
@@ -197,7 +208,7 @@ class WindowSelfAttention(nn.Module):
         return values[:, :height, :width].reshape(batch, length, embed_dim)
 
 
-class AdaLNSwiGLUBlock(nn.Module):
+class AdaLNGEGLUBlock(nn.Module):
     """A two-residual AdaLN block with ONNX state-dict names."""
 
     def __init__(self, embed_dim: int, heads: int, head_dim: int, hidden_dim: int) -> None:
@@ -207,7 +218,7 @@ class AdaLNSwiGLUBlock(nn.Module):
         # Index 1 carries the only block initializer, ``adaln.1.weight/bias``.
         self.adaln = nn.Sequential(nn.SiLU(), nn.Linear(embed_dim, embed_dim * 4))
         self.attn = WindowSelfAttention(embed_dim, heads, head_dim)
-        self.mlp = SwiGLU(embed_dim, hidden_dim)
+        self.mlp = GEGLU(embed_dim, hidden_dim)
 
     def forward(self, tokens: torch.Tensor, condition: torch.Tensor, height: int, width: int) -> torch.Tensor:
         scale1, shift1, scale2, shift2 = self.adaln(condition).chunk(4, dim=-1)
@@ -322,4 +333,5 @@ class ASF(nn.Module):
 
 # Public aliases retained for code written against the first reproduction pass.
 TemporalEmbedding = TimeCondition
-AdaLNBlock = AdaLNSwiGLUBlock
+AdaLNSwiGLUBlock = AdaLNGEGLUBlock
+AdaLNBlock = AdaLNGEGLUBlock

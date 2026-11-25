@@ -91,8 +91,6 @@ def rollout(
         raise ValueError("atmosphere sequence does not cover future guidance for all rollout leads")
     if atmosphere.shape[-2:] != (height, width):
         raise ValueError("atmosphere and history spatial dimensions must match")
-    if atmosphere.device != history.device:
-        raise ValueError("atmosphere and history must be on the same device")
     if start_time.tzinfo is None:
         start_time = start_time.replace(tzinfo=timezone.utc)
 
@@ -125,7 +123,10 @@ def rollout(
                 width=width,
             )
             predictions.append(output.prediction[:, 0])
-            future_atmosphere = atmosphere[:, lead : lead + 1]
+            # Future guidance is commonly kept on CPU for a full 12-step
+            # rollout.  Transfer only the frame consumed by this lead; the
+            # historical same-device path remains unchanged.
+            future_atmosphere = atmosphere[:, lead : lead + 1].to(history.device)
             # Keep the previous two atmosphere frames and append the official
             # future guidance for the prediction time.  Updating this on the
             # final lead makes final_history semantically complete as well.
