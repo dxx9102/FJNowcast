@@ -18,11 +18,12 @@ from torch.nn import functional as F
 
 
 class TSP(nn.Module):
-    """Threshold-sustained pooling for WS/GS/CR/TP.
+    """Apply the release graph's threshold-weighted local/global blend.
 
     The released ONNX graph uses ``Greater`` (strict comparison), not ``GreaterOrEqual``.
     Its constants are approximately ``(0.30857143, 0.27, 0.64285714, 0.05)``;
-    these values therefore take precedence over the older reproduction table.
+    Thresholded values form a radial-kernel response that weights a blend between
+    each original field value and that field's spatial maximum.
     """
 
     thresholds = (0.30857143, 0.27, 0.64285714, 0.05)
@@ -33,22 +34,45 @@ class TSP(nn.Module):
         if kernel_size % 2 == 0 or kernel_size < 1:
             raise ValueError("TSP kernel_size must be a positive odd number")
         self.kernel_size = kernel_size
+        offsets = torch.arange(kernel_size, dtype=torch.float32) - kernel_size // 2
+        distances = torch.sqrt(offsets[:, None].square() + offsets[None, :].square())
+        kernel = 1.0 / (1.0 + distances)
+        self.register_buffer("radial_kernel", kernel[None, None], persistent=False)
 
     def forward(self, local: torch.Tensor) -> torch.Tensor:
         if local.ndim != 4 or local.shape[1] != 8:
             raise ValueError("TSP expects local fields with shape [B,8,H,W]")
-        channels = []
+        selected = local[:, 4:8]
+        thresholds = local.new_tensor(self.thresholds).reshape(1, 4, 1, 1)
+        active = torch.where(selected > thresholds, selected, torch.zeros_like(selected))
+        kernel = self.radial_kernel.to(device=local.device, dtype=local.dtype)
+        kernel = kernel.expand(len(self.channel_indices), -1, -1, -1)
         padding = self.kernel_size // 2
-        for channel, threshold in zip(self.channel_indices, self.thresholds):
-            # ONNX Greater is strict.  Keeping the comparison in tensor space also
-            # preserves the input dtype when the result is consumed by a projection.
-            values = (local[:, channel : channel + 1] > threshold).to(local.dtype)
-            channels.append(F.max_pool2d(values, self.kernel_size, stride=1, padding=padding))
-        return torch.cat(channels, dim=1)
+        response = F.conv2d(active, kernel, padding=padding, groups=len(self.channel_indices))
+        weight = response / (response.amax(dim=(-2, -1), keepdim=True) + 1e-6)
+        maximum = selected.amax(dim=(-2, -1), keepdim=True)
+        return selected * (1.0 - weight) + maximum * weight
 
 
 class AffineLayerNorm(nn.Module):
-    """Layer normalization with the ONNX-compatible weight-only affine term."""
+    """Layer normalization with the release graph's unbiased variance.
+
+    The ONNX graph first computes the biased variance, scales it by
+    ``n / (n - 1)``, and then applies epsilon.  This is deliberately spelled
+    out here because ``F.layer_norm`` uses the biased variance directly.
+    """
+
+    def __init__(self, dimension: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dimension))
+
+    def forward(self, values: torch.Tensor) -> torch.Tensor:
+        return layer_norm_with_optional_weight(values, self.weight, self.eps)
+
+
+class RMSNorm(nn.Module):
+    """Weight-only RMS normalization used by each transformer block."""
 
     def __init__(self, dimension: int, eps: float = 1e-5) -> None:
         super().__init__()
@@ -56,30 +80,53 @@ class AffineLayerNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dimension))
 
     def forward(self, values: torch.Tensor) -> torch.Tensor:
-        mean = values.mean(dim=-1, keepdim=True)
-        variance = (values - mean).square().mean(dim=-1, keepdim=True)
-        return (values - mean) * torch.rsqrt(variance + self.eps) * self.weight
+        root_mean_square = values.square().mean(dim=-1, keepdim=True).add(self.eps).sqrt()
+        return values / root_mean_square * self.weight
+
+
+def layer_norm_with_optional_weight(
+    values: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Apply the release graph's unbiased LayerNorm to internal features."""
+
+    mean = values.mean(dim=-1, keepdim=True)
+    centered = values - mean
+    count = values.shape[-1]
+    variance = centered.square().mean(dim=-1, keepdim=True) * (count / (count - 1))
+    normalized = centered * torch.rsqrt(variance + eps)
+    return normalized if weight is None else normalized * weight
 
 
 class SinusoidalTimeEncoding(nn.Module):
-    """Sin/cos encoding used by each independent scalar time condition."""
+    """Sin/cos encoding used by each independent scalar time condition.
 
-    def __init__(self, dimension: int) -> None:
+    ``step`` uses an exponential frequency grid, while ``hour`` and ``doy`` use
+    integer Fourier frequencies.  The denominator in the exponential grid is
+    the number of frequency pairs: 128 in the released full-size graph.
+    """
+
+    def __init__(self, dimension: int, encoding: str = "exponential") -> None:
         super().__init__()
         if dimension < 2 or dimension % 2:
             raise ValueError("time encoding dimension must be an even number >= 2")
+        if encoding not in {"exponential", "fourier"}:
+            raise ValueError("time encoding must be 'exponential' or 'fourier'")
         self.dimension = dimension
+        self.encoding = encoding
 
     def forward(self, value: torch.Tensor) -> torch.Tensor:
         if value.ndim != 1:
             raise ValueError("time values must have shape [B]")
         half = self.dimension // 2
-        # Equivalent to the Range/Pow/Reciprocal/Einsum chain in ONNX.
-        frequencies = torch.exp(
-            torch.arange(half, device=value.device, dtype=value.dtype)
-            * (-math.log(10000.0) / max(half - 1, 1))
-        )
-        angles = value[:, None] * frequencies[None, :]
+        indices = torch.arange(half, device=value.device, dtype=value.dtype)
+        if self.encoding == "exponential":
+            # Equivalent to the Range/Pow/Reciprocal/Einsum chain in ONNX.
+            frequencies = torch.exp(indices * (-math.log(10000.0) / half))
+            angles = value[:, None] * frequencies[None, :]
+        else:
+            angles = value[:, None] * (2.0 * math.pi) * indices[None, :]
         return torch.cat((angles.sin(), angles.cos()), dim=-1)
 
 
@@ -92,10 +139,15 @@ class TimeEmbedding(nn.Module):
         encoding_dim: int | None = None,
         *,
         bias: nn.Parameter | None = None,
+        encoding: str | None = None,
     ) -> None:
         super().__init__()
         encoding_dim = encoding_dim or max(2, embed_dim // 4)
-        self.encoding = SinusoidalTimeEncoding(encoding_dim)
+        if encoding is None:
+            # ``FuXiDecoder`` identifies the shared-bias embeddings as hour/doy.
+            # Keep that construction contract while permitting explicit choice.
+            encoding = "fourier" if bias is not None else "exponential"
+        self.encoding = SinusoidalTimeEncoding(encoding_dim, encoding)
         self.mlp = nn.Sequential(
             nn.Linear(encoding_dim, embed_dim),
             nn.SiLU(),
@@ -153,15 +205,18 @@ SwiGLU = GEGLU
 
 
 class WindowSelfAttention(nn.Module):
-    """Window attention with independent q/k/v projections.
+    """Global attention with the release graph's public class name.
 
-    The full release uses 24 heads of width 42 (1008 projected dimensions) and
-    non-overlapping 8x8 windows.  Tiny follows the same operation with reduced
-    dimensions.  Padding and cropping keep arbitrary divisible test grids valid.
+    ``window_size`` is retained for constructor compatibility but is not used:
+    the published ONNX graph attends over the full flattened spatial sequence.
+    The full release uses 24 heads of width 42 (1008 projected dimensions),
+    with 9216 tokens at 8x8 patch scale.
     """
 
     def __init__(self, embed_dim: int, heads: int, head_dim: int, window_size: int = 8) -> None:
         super().__init__()
+        if head_dim % 2:
+            raise ValueError("head_dim must be even for rotary position encoding")
         self.heads = heads
         self.head_dim = head_dim
         self.attention_dim = heads * head_dim
@@ -171,41 +226,50 @@ class WindowSelfAttention(nn.Module):
         self.wv = nn.Linear(embed_dim, self.attention_dim, bias=False)
         self.wo = nn.Linear(self.attention_dim, embed_dim, bias=False)
 
+    def _apply_rope(self, values: torch.Tensor) -> torch.Tensor:
+        """Rotate adjacent even/odd channels by their one-dimensional position."""
+
+        sequence_length = values.shape[1]
+        pair_count = self.head_dim // 2
+        indices = torch.arange(pair_count, device=values.device, dtype=values.dtype)
+        inverse_frequencies = 1.0 / (10000.0 ** (2 * indices / self.head_dim))
+        positions = torch.arange(sequence_length, device=values.device, dtype=values.dtype)
+        angles = positions[:, None] * inverse_frequencies[None, :]
+        cosine = angles.cos()[None, :, None, :]
+        sine = angles.sin()[None, :, None, :]
+        pairs = values.reshape(*values.shape[:-1], pair_count, 2)
+        even, odd = pairs.unbind(dim=-1)
+        rotated = torch.stack(
+            (even * cosine - odd * sine, even * sine + odd * cosine),
+            dim=-1,
+        )
+        return rotated.reshape(values.shape)
+
+    def _prepare_qkv(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build RoPE-transposed Q/K/V with ONNX's pre-matmul Q/K scaling."""
+
+        batch, length, _ = tokens.shape
+        q = self.wq(tokens).reshape(batch, length, self.heads, self.head_dim)
+        k = self.wk(tokens).reshape(batch, length, self.heads, self.head_dim)
+        v = self.wv(tokens).reshape(batch, length, self.heads, self.head_dim)
+        q = self._apply_rope(q).transpose(1, 2)
+        k = self._apply_rope(k).transpose(1, 2)
+
+        # The release graph computes this factor in float32 and multiplies Q and
+        # K independently before QK matmul.  Keep the same operation order so
+        # softmax accumulation sees the same rounding path.
+        dimension = tokens.new_tensor(float(self.head_dim))
+        scaling = torch.sqrt(1.0 / torch.sqrt(dimension))
+        return q * scaling, k * scaling, v.transpose(1, 2)
+
     def forward(self, tokens: torch.Tensor, height: int, width: int) -> torch.Tensor:
-        batch, length, embed_dim = tokens.shape
+        batch, length, _ = tokens.shape
         if length != height * width:
             raise ValueError("token length does not match spatial dimensions")
-        window = self.window_size
-        padded_height = math.ceil(height / window) * window
-        padded_width = math.ceil(width / window) * window
-        grid = tokens.reshape(batch, height, width, embed_dim)
-        grid = F.pad(grid, (0, 0, 0, padded_width - width, 0, padded_height - height))
-        windows = grid.reshape(
-            batch,
-            padded_height // window,
-            window,
-            padded_width // window,
-            window,
-            embed_dim,
-        )
-        windows = windows.permute(0, 1, 3, 2, 4, 5).reshape(-1, window * window, embed_dim)
-        q = self.wq(windows).reshape(-1, window * window, self.heads, self.head_dim).transpose(1, 2)
-        k = self.wk(windows).reshape(-1, window * window, self.heads, self.head_dim).transpose(1, 2)
-        v = self.wv(windows).reshape(-1, window * window, self.heads, self.head_dim).transpose(1, 2)
-        attention = (q @ k.transpose(-2, -1)) * (self.head_dim**-0.5)
-        values = (attention.softmax(dim=-1) @ v).transpose(1, 2).reshape(
-            -1, window * window, self.attention_dim
-        )
-        values = self.wo(values).reshape(
-            batch,
-            padded_height // window,
-            padded_width // window,
-            window,
-            window,
-            embed_dim,
-        )
-        values = values.permute(0, 1, 3, 2, 4, 5).reshape(batch, padded_height, padded_width, embed_dim)
-        return values[:, :height, :width].reshape(batch, length, embed_dim)
+        q, k, v = self._prepare_qkv(tokens)
+        attention = q @ k.transpose(-2, -1)
+        values = (attention.softmax(dim=-1) @ v).transpose(1, 2).reshape(batch, length, self.attention_dim)
+        return self.wo(values)
 
 
 class AdaLNGEGLUBlock(nn.Module):
@@ -213,19 +277,19 @@ class AdaLNGEGLUBlock(nn.Module):
 
     def __init__(self, embed_dim: int, heads: int, head_dim: int, hidden_dim: int) -> None:
         super().__init__()
-        self.norm1 = AffineLayerNorm(embed_dim)
-        self.norm2 = AffineLayerNorm(embed_dim)
+        self.norm1 = RMSNorm(embed_dim)
+        self.norm2 = RMSNorm(embed_dim)
         # Index 1 carries the only block initializer, ``adaln.1.weight/bias``.
         self.adaln = nn.Sequential(nn.SiLU(), nn.Linear(embed_dim, embed_dim * 4))
         self.attn = WindowSelfAttention(embed_dim, heads, head_dim)
         self.mlp = GEGLU(embed_dim, hidden_dim)
 
     def forward(self, tokens: torch.Tensor, condition: torch.Tensor, height: int, width: int) -> torch.Tensor:
-        scale1, shift1, scale2, shift2 = self.adaln(condition).chunk(4, dim=-1)
-        normalized = self.norm1(tokens) * (1 + scale1[:, None]) + shift1[:, None]
-        tokens = tokens + self.attn(normalized, height, width)
-        normalized = self.norm2(tokens) * (1 + scale2[:, None]) + shift2[:, None]
-        return tokens + self.mlp(normalized)
+        attn_scale, attn_gate, mlp_scale, mlp_gate = self.adaln(condition).chunk(4, dim=-1)
+        normalized = self.norm1(tokens) * (1 + attn_scale[:, None])
+        tokens = tokens + attn_gate[:, None] * self.attn(normalized, height, width)
+        normalized = self.norm2(tokens) * (1 + mlp_scale[:, None])
+        return tokens + mlp_gate[:, None] * self.mlp(normalized)
 
 
 class StaticEmbedding(nn.Module):
@@ -280,9 +344,7 @@ class PredictionBranch(nn.Module):
         output_size: int,
     ) -> torch.Tensor:
         projected = self.linear(tokens)
-        mean = projected.mean(dim=-1, keepdim=True)
-        variance = (projected - mean).square().mean(dim=-1, keepdim=True)
-        normalized = (projected - mean) * torch.rsqrt(variance + 1e-5)
+        normalized = layer_norm_with_optional_weight(projected)
         scale, shift = self.adaln.scale_shift(condition).chunk(2, dim=-1)
         tokens = normalized * (1 + scale[:, None]) + shift[:, None]
         features = tokens.transpose(1, 2).reshape(tokens.shape[0], -1, height, width)

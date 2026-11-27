@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from dataclasses import dataclass
 
 import torch
@@ -88,47 +89,96 @@ class FuXiDecoder(nn.Module):
     def forward(
         self,
         network_history: torch.Tensor,
-        local_current: torch.Tensor,
+        local_history: torch.Tensor,
         static_fields: torch.Tensor,
         step: torch.Tensor,
         hour: torch.Tensor,
         doy: torch.Tensor,
         *,
         output_size: int,
+        capture: MutableMapping[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         model = self._config
         batch = network_history.shape[0]
         height = network_history.shape[-2]
         width = network_history.shape[-1]
-        # The published graph writes the deterministic TSP result back into the
-        # last frame's four severe-weather local channels before patch embedding.
-        # This is input sanitization, not a learned projection, so no extra
-        # parameters are introduced here.
-        tsp_values = self.tsp(local_current)
+        expected_local_shape = (
+            batch,
+            model.history_frames,
+            model.output_channels,
+            height,
+            width,
+        )
+        if tuple(local_history.shape) != expected_local_shape:
+            raise ValueError(
+                "local_history must have shape "
+                f"[B,{model.history_frames},{model.output_channels},{height},{width}]"
+            )
+        # The release graph applies TSP to all history frames: Slice_1 selects
+        # their last four local channels, the TSP nodes run on [B*F,4,H,W], and
+        # ScatterND writes the results back into channels 74:78 of every frame.
+        # This is deterministic input sanitization, not a learned projection.
+        flat_local = local_history.reshape(
+            batch * model.history_frames,
+            model.output_channels,
+            height,
+            width,
+        )
+        tsp_values = self.tsp(flat_local)
+        if capture is not None:
+            capture["tsp.output"] = tsp_values.detach()
         local_offset = model.input_channels - 8
-        if tsp_values.shape != (batch, len(TSP.channel_indices), height, width):
+        expected_tsp_shape = (
+            batch * model.history_frames,
+            len(TSP.channel_indices),
+            height,
+            width,
+        )
+        if tsp_values.shape != expected_tsp_shape:
             raise ValueError("TSP must return four severe-weather channels on the input grid")
-        sanitized_last = network_history[:, -1].clone()
+        network_history = network_history.clone()
+        tsp_history = tsp_values.reshape(
+            batch,
+            model.history_frames,
+            len(TSP.channel_indices),
+            height,
+            width,
+        )
         for output_index, local_index in enumerate(TSP.channel_indices):
-            sanitized_last[:, local_offset + local_index] = tsp_values[:, output_index]
-        network_history = torch.cat((network_history[:, :-1], sanitized_last.unsqueeze(1)), dim=1)
+            network_history[:, :, local_offset + local_index] = tsp_history[
+                :, :, output_index
+            ]
+        if capture is not None:
+            capture["history.sanitized"] = network_history.detach()
         flat_history = network_history.reshape(batch, model.history_frames * model.input_channels, height, width)
         patch_tokens = self.patch_embed(flat_history)
         static_tokens = self.const_embed(static_fields)
         if static_tokens.shape[1] != patch_tokens.shape[1]:
             raise ValueError("static and history embeddings produced different token grids")
         tokens = patch_tokens + static_tokens
+        if capture is not None:
+            capture["patch.norm"] = patch_tokens.detach()
+            capture["static.norm"] = static_tokens.detach()
+            capture["tokens.patch_plus_static"] = tokens.detach()
         token_height = height // model.patch_size
         token_width = width // model.patch_size
         condition = self.step_embed(step) + self.hour_embed(hour) + self.doy_embed(doy)
-        previous = local_current
+        if capture is not None:
+            capture["time.condition"] = condition.detach()
+        previous = local_history[:, -1]
         final_tokens = tokens
-        for layer, head, alpha in zip(self.layers, self.pred_layer, self.alpha_layer):
-            for block in layer.blocks:
+        for stage_index, (layer, head, alpha) in enumerate(
+            zip(self.layers, self.pred_layer, self.alpha_layer)
+        ):
+            for block_index, block in enumerate(layer.blocks):
                 tokens = block(tokens, condition, token_height, token_width)
+                if capture is not None:
+                    capture[f"block.{stage_index}.{block_index}.output"] = tokens.detach()
             # ONNX adds the normalized patch embedding as a residual before each
             # prediction layer (Add_8/Add_10/Add_12/Add_14).
             stage_features = tokens + patch_tokens
+            if capture is not None:
+                capture[f"stage.{stage_index}.feature"] = stage_features.detach()
             stage_prediction = head(
                 stage_features,
                 condition,
@@ -136,7 +186,11 @@ class FuXiDecoder(nn.Module):
                 token_width,
                 output_size,
             )
+            if capture is not None:
+                capture[f"stage.{stage_index}.prediction"] = stage_prediction.detach()
             previous = self._fuse(previous, stage_prediction, alpha)
+            if capture is not None:
+                capture[f"stage.{stage_index}.fusion"] = previous.detach()
             tokens = stage_features
             final_tokens = stage_features
         return previous, final_tokens
@@ -230,27 +284,34 @@ class FuXiNowcast(nn.Module):
         doy: torch.Tensor,
         *,
         return_aux: bool = False,
+        capture: MutableMapping[str, torch.Tensor] | None = None,
     ) -> ForecastOutput:
         self._validate_inputs(history, step, hour, doy)
         model = self.config
         batch = history.shape[0]
         local_history_physical = history[:, :, model.input_channels - model.output_channels :]
         local_history = self._normalize_local(local_history_physical)
+        if capture is not None:
+            capture["normalized.last_local"] = local_history[:, -1].detach()
         # Atmosphere is supplied in the representation expected by the release
         # model; the eight local channels cross the explicit mean/std boundary.
         network_history = torch.cat((history[:, :, :70], local_history), dim=2)
         static_fields = self.const.to(device=history.device, dtype=history.dtype).expand(batch, -1, -1, -1)
         prediction_normalized, final_tokens = self.decoder(
             network_history,
-            local_history[:, -1],
+            local_history,
             static_fields,
             step,
             hour,
             doy,
             output_size=model.input_size,
+            capture=capture,
         )
         prediction = self._denormalize_local(prediction_normalized.unsqueeze(1))
         next_history = torch.cat((local_history_physical[:, 1:], prediction), dim=1)
+        if capture is not None:
+            capture["denormalized.prediction"] = prediction.detach()
+            capture["next_history"] = next_history.detach()
         tp_logits = None
         if return_aux:
             token_height = model.input_size // model.patch_size

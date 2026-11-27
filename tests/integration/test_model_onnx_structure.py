@@ -15,13 +15,28 @@ RELEASE_MODEL = Path("references/FuXi_Nowcast_model/model_code/model.onnx")
 def test_tsp_uses_strict_release_greater_thresholds() -> None:
     tsp = TSP()
     fields = torch.zeros(1, 8, 17, 17)
-    for output_channel, (input_channel, threshold) in enumerate(zip(TSP.channel_indices, TSP.thresholds)):
-        fields[:, input_channel, 8, 8] = threshold
-        assert tsp(fields)[:, output_channel].sum() == 0
-        fields[:, input_channel, 8, 8] = torch.nextafter(
-            torch.tensor(threshold, dtype=fields.dtype), torch.tensor(float("inf"))
-        )
-        assert tsp(fields)[:, output_channel].sum() > 0
+    thresholds = fields.new_tensor(TSP.thresholds)
+    for channel, threshold in enumerate(thresholds):
+        fields[:, 4 + channel, 4, 4] = threshold
+        fields[:, 4 + channel, 4, 10] = threshold + 0.5
+
+    selected = fields[:, 4:8]
+    kernel_axis = torch.arange(15, dtype=fields.dtype) - 7
+    distances = torch.sqrt(kernel_axis[:, None].square() + kernel_axis[None, :].square())
+    kernel = (1.0 / (1.0 + distances))[None, None].expand(4, 1, 15, 15)
+
+    def reference(inclusive: bool) -> torch.Tensor:
+        threshold_values = thresholds.reshape(1, 4, 1, 1)
+        active_mask = selected >= threshold_values if inclusive else selected > threshold_values
+        active = torch.where(active_mask, selected, torch.zeros_like(selected))
+        response = torch.nn.functional.conv2d(active, kernel, padding=7, groups=4)
+        weight = response / (response.amax(dim=(-2, -1), keepdim=True) + 1e-6)
+        maximum = selected.amax(dim=(-2, -1), keepdim=True)
+        return selected * (1.0 - weight) + maximum * weight
+
+    actual = tsp(fields)
+    torch.testing.assert_close(actual, reference(inclusive=False))
+    assert not torch.equal(actual, reference(inclusive=True))
 
 
 def test_tiny_state_dict_has_release_module_names() -> None:
