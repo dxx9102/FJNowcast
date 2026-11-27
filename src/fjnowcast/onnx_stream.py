@@ -323,6 +323,38 @@ def inspect_onnx(path: str | Path) -> OnnxInspection:
     return OnnxInspection(model_sha256(source), int(model.ir_version), opset, inputs, outputs, nodes, initializers)
 
 
+def collect_onnx_node_outputs(path: str | Path) -> frozenset[str]:
+    """Collect every node output name without materializing initializer payloads."""
+
+    source = Path(path)
+    outputs: set[str] = set()
+    with source.open("rb") as handle:
+        handle.seek(0, 2)
+        model_end = handle.tell()
+        handle.seek(0)
+        graph: tuple[int, int] | None = None
+        for number, wire_type, value, payload_length in _iter_wire_fields(handle, model_end):
+            if number == 7 and wire_type == 2 and payload_length is not None:
+                graph = (value, payload_length)
+        if graph is None:
+            raise ValueError("ONNX model does not contain a GraphProto")
+        graph_offset, graph_length = graph
+        handle.seek(graph_offset)
+        for number, wire_type, value, payload_length in _iter_wire_fields(
+            handle, graph_offset + graph_length
+        ):
+            if number != 1 or wire_type != 2 or payload_length is None:
+                continue
+            node_offset = value
+            handle.seek(node_offset)
+            for field_number, field_wire, field_value, field_length in _iter_wire_fields(
+                handle, node_offset + payload_length
+            ):
+                if field_number == 2 and field_wire == 2 and field_length is not None:
+                    outputs.add(_read_text(handle, field_value, field_length))
+    return frozenset(outputs)
+
+
 def _stream_initializer_records(path: str | Path, names: set[str]) -> dict[str, dict[str, Any]]:
     records: dict[str, dict[str, Any]] = {}
     source = Path(path)
