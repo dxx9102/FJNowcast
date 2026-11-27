@@ -52,6 +52,8 @@ def test_official_release_sample_full_rollout_and_plot() -> None:
     rollout = run_release_rollout(sample)
     assert rollout.result.predictions.shape == (1, 6, 8, 768, 768)
     assert torch.isfinite(rollout.result.predictions).all()
+    assert rollout.onnx_predictions.shape == (1, 6, 8, 768, 768)
+    assert np.isfinite(rollout.onnx_predictions).all()
     prediction = rollout.result.predictions[:, 0:1]
     reconstructed_next_history = torch.cat((sample.history[:, 1:, 70:].to(prediction.device), prediction), dim=1)
     assert np.allclose(
@@ -59,6 +61,19 @@ def test_official_release_sample_full_rollout_and_plot() -> None:
     )
     assert np.allclose(
         prediction.detach().cpu().numpy(), rollout.onnx_prediction, atol=1e-4, rtol=1e-4
+    )
+    pytorch_predictions = rollout.result.predictions.detach().cpu().numpy()
+    max_abs_error = float(np.max(np.abs(pytorch_predictions - rollout.onnx_predictions)))
+    mean_abs_error = float(np.mean(np.abs(pytorch_predictions - rollout.onnx_predictions)))
+    np.testing.assert_allclose(
+        pytorch_predictions,
+        rollout.onnx_predictions,
+        atol=1e-4,
+        rtol=1e-4,
+        err_msg=(
+            "six-step PyTorch rollout differs from ONNX: "
+            f"max_abs={max_abs_error:.9g}, mean_abs={mean_abs_error:.9g}"
+        ),
     )
     expected_target_times = tuple(
         datetime(2025, 6, 16, hour, tzinfo=timezone.utc) for hour in range(10, 16)
@@ -70,11 +85,13 @@ def test_official_release_sample_full_rollout_and_plot() -> None:
 
     artifact_dir = Path(os.environ.get("FJNOWCAST_ARTIFACT_DIR", DEFAULT_ARTIFACT_DIR))
     artifact = save_cr_comparison_plot(
-        sample.observations_cr.numpy(),
+        rollout.onnx_predictions[0, :, 6],
         rollout.result.predictions[0, :, 6].detach().cpu().numpy(),
         sample.lat,
         sample.lon,
-        artifact_dir / "cr_obs_vs_prediction_t1_t6.png",
+        artifact_dir / "cr_onnx_vs_pytorch_t1_t6.png",
+        reference_label="ONNX",
+        prediction_label="PyTorch",
     )
     assert artifact.is_file()
     assert artifact.stat().st_size > 0

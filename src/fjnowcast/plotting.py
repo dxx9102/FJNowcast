@@ -49,23 +49,25 @@ def paper_rain_norm():
 
 
 def save_cr_comparison_plot(
-    observations: np.ndarray,
+    reference: np.ndarray,
     predictions: np.ndarray,
     lat: Sequence[float],
     lon: Sequence[float],
     path: str | Path,
     *,
+    reference_label: str = "Reference",
+    prediction_label: str = "Prediction",
     titles: Sequence[str] | None = None,
 ) -> Path:
-    """Save a 2x6 observed-versus-predicted CR panel using lat/lon coordinates."""
+    """Save a 2x6 reference-versus-predicted CR panel using lat/lon coordinates."""
 
-    observations = np.asarray(observations)
+    reference = np.asarray(reference)
     predictions = np.asarray(predictions)
-    if observations.shape != predictions.shape or observations.ndim != 3 or observations.shape[0] != 6:
-        raise ValueError("observations and predictions must both have shape [6,H,W]")
+    if reference.shape != predictions.shape or reference.ndim != 3 or reference.shape[0] != 6:
+        raise ValueError("reference and predictions must both have shape [6,H,W]")
     lat = np.asarray(lat)
     lon = np.asarray(lon)
-    if observations.shape[-2:] != (lat.size, lon.size):
+    if reference.shape[-2:] != (lat.size, lon.size):
         raise ValueError("CR arrays and lat/lon coordinates have incompatible shapes")
     if titles is None:
         titles = default_cr_titles()
@@ -84,11 +86,13 @@ def save_cr_comparison_plot(
     longitude, latitude = np.meshgrid(lon, lat)
     mesh = None
     for lead, title in enumerate(titles):
-        mesh = axes[0, lead].pcolormesh(longitude, latitude, observations[lead], cmap=cmap, norm=norm, shading="auto")
+        mesh = axes[0, lead].pcolormesh(
+            longitude, latitude, reference[lead], cmap=cmap, norm=norm, shading="auto"
+        )
         axes[0, lead].set_title(str(title), fontsize=9)
         axes[1, lead].pcolormesh(longitude, latitude, predictions[lead], cmap=cmap, norm=norm, shading="auto")
-        axes[0, lead].set_xlabel("OBS" if lead == 0 else "")
-        axes[1, lead].set_xlabel("PyTorch" if lead == 0 else "")
+        axes[0, lead].set_xlabel(reference_label if lead == 0 else "")
+        axes[1, lead].set_xlabel(prediction_label if lead == 0 else "")
     axes[0, 0].set_ylabel("CR (dBZ)")
     axes[1, 0].set_ylabel("CR (dBZ)")
     figure.colorbar(mesh, ax=axes, ticks=PAPER_RAIN_TICKS, extend="both", label="Reflectivity (dBZ)")

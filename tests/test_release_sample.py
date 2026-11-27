@@ -1,10 +1,13 @@
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
-from fjnowcast.models.components import GEGLU, SwiGLU
+import fjnowcast.release_sample as release_sample_module
+from fjnowcast.models import FuXiNowcast, tiny_config
+from fjnowcast.models.components import GEGLU, TSP, SwiGLU
 from fjnowcast.plotting import (
     PAPER_RAIN_BOUNDARIES,
     PAPER_RAIN_COLORS,
@@ -23,6 +26,40 @@ def test_geglu_uses_exact_gelu_and_keeps_legacy_alias() -> None:
     expected = layer.fc2(content * torch.nn.functional.gelu(gate, approximate="none"))
     assert torch.equal(layer(values), expected)
     assert SwiGLU is GEGLU
+
+
+def _tsp_onnx_reference(local: torch.Tensor, *, inclusive: bool = False) -> torch.Tensor:
+    thresholds = local.new_tensor((0.30857143, 0.27, 0.64285714, 0.05)).reshape(1, 4, 1, 1)
+    selected = local[:, 4:8]
+    active_mask = selected >= thresholds if inclusive else selected > thresholds
+    active = torch.where(active_mask, selected, torch.zeros_like(selected))
+    offsets = torch.arange(15, dtype=local.dtype, device=local.device) - 7
+    distances = torch.sqrt(offsets[:, None].square() + offsets[None, :].square())
+    radial_kernel = (1.0 / (1.0 + distances))[None, None].expand(4, 1, 15, 15)
+    response = torch.nn.functional.conv2d(active, radial_kernel, padding=7, groups=4)
+    weight = response / (response.amax(dim=(-2, -1), keepdim=True) + 1e-6)
+    maximum = selected.amax(dim=(-2, -1), keepdim=True)
+    return selected * (1.0 - weight) + maximum * weight
+
+
+def test_tsp_matches_release_onnx_formula_and_keeps_kernel_out_of_state_dict() -> None:
+    torch.manual_seed(19)
+    local = torch.rand((2, 8, 9, 11), dtype=torch.float32, device="cpu")
+    thresholds = local.new_tensor(TSP.thresholds)
+    local[0, 4, 4, 4] = thresholds[0]
+    local[0, 4, 4, 5] = torch.nextafter(thresholds[0], torch.tensor(float("inf")))
+    tsp = TSP()
+
+    kernel = tsp.radial_kernel[0, 0]
+    assert kernel[7, 7].item() == 1.0
+    assert kernel[7, 8].item() == 0.5
+    assert kernel[7, 0].item() == 0.125
+    assert torch.isclose(kernel[0, 0], torch.tensor(1.0 / (1.0 + 98**0.5)), atol=1e-8)
+    torch.testing.assert_close(tsp(local), _tsp_onnx_reference(local))
+    assert not torch.equal(_tsp_onnx_reference(local), _tsp_onnx_reference(local, inclusive=True))
+    assert "radial_kernel" not in tsp.state_dict()
+    model = FuXiNowcast(tiny_config())
+    assert not any(key.startswith("decoder.tsp.") for key in model.state_dict())
 
 
 def test_release_adapter_scales_atmosphere_tp_by_1000_before_log1p() -> None:
@@ -44,14 +81,16 @@ def test_paper_color_scale_and_png_generation(tmp_path: Path) -> None:
     titles = default_cr_titles()
     assert all(f"T+{lead}" in title for lead, title in enumerate(titles, start=1))
     assert all(f"2025-06-16 {hour:02d}:00 UTC" in title for hour, title in zip(range(10, 16), titles))
-    observations = np.zeros((6, 4, 5), dtype=np.float32)
-    predictions = np.ones_like(observations) * 30
+    reference = np.zeros((6, 4, 5), dtype=np.float32)
+    predictions = np.ones_like(reference) * 30
     output = save_cr_comparison_plot(
-        observations,
+        reference,
         predictions,
         np.linspace(36.0, 35.0, 4),
         np.linspace(114.0, 115.0, 5),
         tmp_path / "cr.png",
+        reference_label="ONNX",
+        prediction_label="PyTorch",
     )
     assert output.is_file()
     assert output.stat().st_size > 0
@@ -79,3 +118,90 @@ def test_release_sample_time_validation() -> None:
     assert validated[0].isoformat() == "2025-06-16T07:00:00+00:00"
     with pytest.raises(ValueError, match="hourly UTC"):
         validate_release_times(values + np.timedelta64(1, "h"))
+
+
+def test_release_sample_session_keeps_default_graph_optimization(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured: dict[str, object] = {}
+    sentinel = object()
+
+    def create_session(
+        onnx_path: str | Path,
+        *,
+        purpose: str,
+        preserve_intermediates: bool = False,
+    ) -> object:
+        captured["onnx_path"] = onnx_path
+        captured["purpose"] = purpose
+        captured["preserve_intermediates"] = preserve_intermediates
+        return sentinel
+
+    monkeypatch.setattr(release_sample_module, "create_onnx_cuda_session", create_session)
+    onnx_path = tmp_path / "model.onnx"
+    session = release_sample_module._cuda_ort_session(onnx_path)
+
+    assert session is sentinel
+    assert captured == {
+        "onnx_path": onnx_path,
+        "purpose": "release integration",
+        "preserve_intermediates": False,
+    }
+
+
+def test_onnx_rollout_updates_future_atmosphere_and_step_conditions() -> None:
+    class FakeSession:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, np.ndarray]] = []
+
+        def run(self, _output_names: None, values: dict[str, np.ndarray]):
+            self.calls.append({key: value.copy() for key, value in values.items()})
+            step = int(values["step"][0])
+            prediction = np.full((1, 1, 8, 2, 3), float(step + 1), dtype=np.float32)
+            next_history = np.zeros((1, 3, 8, 2, 3), dtype=np.float32)
+            next_history[:, -1] = prediction[:, 0]
+            return next_history, prediction
+
+    raw_history = np.zeros((1, 3, 78, 2, 3), dtype=np.float32)
+    raw_history[:, 0] = 1.0
+    raw_history[:, 1] = 2.0
+    raw_history[:, 2] = 3.0
+    future_atmosphere = np.zeros((1, 3, 70, 2, 3), dtype=np.float32)
+    for step in range(3):
+        future_atmosphere[:, step] = 100.0 + step
+    session = FakeSession()
+
+    predictions, next_history = release_sample_module._run_onnx_rollout_session(
+        session,
+        raw_history,
+        future_atmosphere,
+        start_time=datetime(2025, 6, 16, 23, tzinfo=timezone.utc),
+        steps=3,
+    )
+
+    assert predictions.shape == (1, 3, 8, 2, 3)
+    np.testing.assert_array_equal(predictions[:, :, 0, 0, 0], [[1.0, 2.0, 3.0]])
+    assert next_history.shape == (1, 3, 8, 2, 3)
+    assert len(session.calls) == 3
+    np.testing.assert_array_equal(
+        np.stack([call["step"] for call in session.calls]), [[0.0], [1.0], [2.0]]
+    )
+    np.testing.assert_allclose(
+        np.stack([call["hour"] for call in session.calls]),
+        [[23.0 / 24.0], [0.0], [1.0 / 24.0]],
+    )
+    np.testing.assert_allclose(
+        np.stack([call["doy"] for call in session.calls]),
+        [[167.0 / 365.0], [168.0 / 365.0], [168.0 / 365.0]],
+    )
+
+    np.testing.assert_array_equal(session.calls[1]["input"][:, 0], raw_history[:, 1])
+    np.testing.assert_array_equal(session.calls[1]["input"][:, 1], raw_history[:, 2])
+    np.testing.assert_array_equal(session.calls[1]["input"][:, 2, :70], future_atmosphere[:, 0])
+    np.testing.assert_array_equal(session.calls[1]["input"][:, 2, 70:], predictions[:, 0])
+
+    np.testing.assert_array_equal(session.calls[2]["input"][:, 0], raw_history[:, 2])
+    np.testing.assert_array_equal(session.calls[2]["input"][:, 1, :70], future_atmosphere[:, 0])
+    np.testing.assert_array_equal(session.calls[2]["input"][:, 1, 70:], predictions[:, 0])
+    np.testing.assert_array_equal(session.calls[2]["input"][:, 2, :70], future_atmosphere[:, 1])
+    np.testing.assert_array_equal(session.calls[2]["input"][:, 2, 70:], predictions[:, 1])

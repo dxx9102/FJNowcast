@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import gc
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,7 @@ from fjnowcast.data.manifest import ChannelManifest
 from fjnowcast.models.config import full_config
 from fjnowcast.models.nowcast import FuXiNowcast
 from fjnowcast.onnx_mapping import WeightImportReport, import_onnx_weights
+from fjnowcast.onnx_runtime import create_onnx_cuda_session, cuda_tf32_disabled
 from fjnowcast.rollout import RolloutResult, rollout
 
 DEFAULT_SAMPLE_PATH = Path("references/FuXi_Nowcast_model/running_code/sample_data/input.nc")
@@ -163,24 +164,124 @@ def load_release_sample(
 
 
 def _cuda_ort_session(onnx_path: str | Path) -> Any:
+    return create_onnx_cuda_session(onnx_path, purpose="release integration")
+
+
+def _onnx_condition_feed(start_time: datetime, step: int) -> dict[str, np.ndarray]:
+    condition_time = start_time + timedelta(hours=step)
+    return {
+        "step": np.array([float(step)], dtype=np.float32),
+        "hour": np.array([condition_time.hour / 24.0], dtype=np.float32),
+        "doy": np.array(
+            [min(condition_time.timetuple().tm_yday, 365) / 365.0],
+            dtype=np.float32,
+        ),
+    }
+
+
+def _run_onnx_rollout_session(
+    session: Any,
+    raw_history: np.ndarray,
+    future_atmosphere: np.ndarray,
+    *,
+    start_time: datetime,
+    steps: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run an ONNX rollout with the release graph's autoregressive state update."""
+
+    raw_history = np.asarray(raw_history)
+    future_atmosphere = np.asarray(future_atmosphere)
+    if raw_history.ndim != 5 or raw_history.shape[0] != 1 or raw_history.shape[1] != 3:
+        raise ValueError("raw_history must have shape [1,3,78,H,W]")
+    if raw_history.shape[2] != RELEASE_CHANNELS:
+        raise ValueError(f"raw_history must contain {RELEASE_CHANNELS} channels")
+    spatial_shape = raw_history.shape[-2:]
+    if (
+        future_atmosphere.ndim != 5
+        or future_atmosphere.shape[0] != 1
+        or future_atmosphere.shape[2] != ATMOSPHERE_CHANNELS
+        or future_atmosphere.shape[-2:] != spatial_shape
+    ):
+        raise ValueError("future_atmosphere must have shape [1,T,70,H,W] matching raw_history")
+    if steps < 1:
+        raise ValueError("steps must be positive")
+    if future_atmosphere.shape[1] < steps:
+        raise ValueError("future_atmosphere does not cover every requested rollout step")
+
+    current = raw_history.copy()
+    predictions = []
+    first_next_history: np.ndarray | None = None
+    for step in range(steps):
+        feed = {"input": current, **_onnx_condition_feed(start_time, step)}
+        outputs = session.run(None, feed)
+        if len(outputs) != 2:
+            raise RuntimeError(f"release ONNX graph must return two outputs, got {len(outputs)}")
+        next_history = np.asarray(outputs[0])
+        prediction = np.asarray(outputs[1])
+        expected_history_shape = (1, 3, LOCAL_CHANNELS, *spatial_shape)
+        expected_prediction_shape = (1, 1, LOCAL_CHANNELS, *spatial_shape)
+        if next_history.shape != expected_history_shape:
+            raise ValueError(
+                "ONNX next history must have shape "
+                f"{expected_history_shape}, got {next_history.shape}"
+            )
+        if prediction.shape != expected_prediction_shape:
+            raise ValueError(
+                "ONNX prediction must have shape "
+                f"{expected_prediction_shape}, got {prediction.shape}"
+            )
+        if next_history.dtype != np.float32 or prediction.dtype != np.float32:
+            raise TypeError("ONNX rollout outputs must use float32")
+        if first_next_history is None:
+            first_next_history = next_history.copy()
+        predictions.append(prediction[:, 0].copy())
+        if step + 1 < steps:
+            output_concat = np.concatenate(
+                (future_atmosphere[:, step : step + 1], prediction), axis=2
+            )
+            current = np.concatenate((current[:, -2:], output_concat), axis=1)
+
+    assert first_next_history is not None
+    return np.stack(predictions, axis=1), first_next_history
+
+
+@dataclass(frozen=True)
+class OnnxRollout:
+    """Six-step ONNX predictions and the first-step rolling history output."""
+
+    predictions: np.ndarray
+    next_history: np.ndarray
+
+
+def run_onnx_rollout(
+    sample: ReleaseSample,
+    onnx_path: str | Path = DEFAULT_ONNX_PATH,
+    *,
+    steps: int = 6,
+) -> OnnxRollout:
+    """Run the official raw-input ONNX rollout and release its CUDA session."""
+
+    if sample.raw.shape != (9, RELEASE_CHANNELS, 768, 768):
+        raise ValueError("official sample raw input must have shape [9,78,768,768]")
+    if steps < 1 or steps > sample.raw.shape[0] - 3:
+        raise ValueError("steps must be covered by the sample's future frames")
+    raw_history = sample.raw[:3].unsqueeze(0).cpu().numpy()
+    future_atmosphere = sample.raw[3 : 3 + steps, :ATMOSPHERE_CHANNELS].unsqueeze(0).cpu().numpy()
+    session = _cuda_ort_session(onnx_path)
     try:
-        import onnxruntime as ort
-    except ImportError as exc:
-        raise RuntimeError("release integration requires onnxruntime-gpu") from exc
-    available = tuple(ort.get_available_providers())
-    if "CUDAExecutionProvider" not in available:
-        raise RuntimeError(
-            "release integration requires ONNX Runtime CUDAExecutionProvider; "
-            f"available providers: {available}"
+        predictions, next_history = _run_onnx_rollout_session(
+            session,
+            raw_history,
+            future_atmosphere,
+            start_time=sample.times[2],
+            steps=steps,
         )
-    try:
-        session = ort.InferenceSession(str(onnx_path), providers=["CUDAExecutionProvider"])
-    except Exception as exc:
-        raise RuntimeError(f"could not create ONNX Runtime CUDA session: {exc}") from exc
-    if "CUDAExecutionProvider" not in tuple(session.get_providers()):
+        return OnnxRollout(predictions, next_history)
+    finally:
         del session
-        raise RuntimeError("ONNX Runtime did not activate CUDAExecutionProvider")
-    return session
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 def run_onnx_first_step(
@@ -219,6 +320,7 @@ class ReleaseRollout:
     model: FuXiNowcast
     result: RolloutResult
     mapping: WeightImportReport
+    onnx_predictions: np.ndarray
     onnx_next_history: np.ndarray
     onnx_prediction: np.ndarray
 
@@ -229,25 +331,31 @@ def run_release_rollout(
     onnx_path: str | Path = DEFAULT_ONNX_PATH,
     device: torch.device | str = "cuda",
 ) -> ReleaseRollout:
-    """Run ONNX first, then import weights and execute the six-step PyTorch rollout."""
+    """Run the six-step ONNX rollout, then execute the matching PyTorch rollout."""
 
     device = torch.device(device)
     if device.type != "cuda" or not torch.cuda.is_available():
         raise RuntimeError("release integration requires a CUDA-enabled PyTorch device")
-    raw_next_history, raw_prediction = run_onnx_first_step(
-        sample.raw[:3].unsqueeze(0), onnx_path, start_time=sample.times[2]
-    )
-    model = FuXiNowcast(full_config()).eval()
-    mapping = import_onnx_weights(model, onnx_path, strict=True)
-    model.to(device)
-    result = rollout(
-        model,
-        sample.history.to(device),
-        sample.future_atmosphere,
-        start_time=sample.times[2],
-        steps=6,
-    )
-    return ReleaseRollout(model, result, mapping, raw_next_history, raw_prediction)
+    with cuda_tf32_disabled():
+        onnx_rollout = run_onnx_rollout(sample, onnx_path, steps=6)
+        model = FuXiNowcast(full_config()).eval()
+        mapping = import_onnx_weights(model, onnx_path, strict=True)
+        model.to(device)
+        result = rollout(
+            model,
+            sample.history.to(device),
+            sample.future_atmosphere,
+            start_time=sample.times[2],
+            steps=6,
+        )
+        return ReleaseRollout(
+            model=model,
+            result=result,
+            mapping=mapping,
+            onnx_predictions=onnx_rollout.predictions,
+            onnx_next_history=onnx_rollout.next_history,
+            onnx_prediction=onnx_rollout.predictions[:, 0:1],
+        )
 
 
 __all__ = [
@@ -256,6 +364,7 @@ __all__ = [
     "DEFAULT_ONNX_PATH",
     "DEFAULT_SAMPLE_PATH",
     "DEFAULT_STD_PATH",
+    "OnnxRollout",
     "ReleaseRollout",
     "ReleaseSample",
     "adapt_release_input",
@@ -263,6 +372,7 @@ __all__ = [
     "normalize_release_input",
     "normalize_release_sample",
     "run_onnx_first_step",
+    "run_onnx_rollout",
     "run_release_rollout",
     "validate_release_times",
 ]
