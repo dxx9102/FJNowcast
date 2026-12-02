@@ -48,70 +48,38 @@ def build_alignment_points(
 ) -> tuple[AlignmentPoint, ...]:
     """Build the explicit execution-order mapping for the release graph."""
 
-    points = [
-        _point("normalized.last_local", "/Cast_9_output_0", "last_local_nchw"),
-        _point("tsp.output", "/decoder/Add_1_output_0"),
-        _point("history.sanitized", "/decoder/ScatterND_output_0"),
-        _point("patch.conv", "/decoder/patch_embed/input_proj/Conv_output_0"),
-        _point("patch.norm", "/decoder/patch_embed/norm/Mul_2_output_0"),
-        _point("static.conv", "/decoder/const_embed/proj/Conv_output_0"),
-        _point("static.norm", "/decoder/const_embed/norm/Mul_2_output_0"),
-        _point("tokens.patch_plus_static", "/decoder/Add_4_output_0"),
-        _point("time.condition", "/decoder/Add_7_output_0"),
-    ]
-    fusion_names = (
-        "/decoder/Where_6_output_0",
-        "/decoder/Where_8_output_0",
-        "/decoder/Where_10_output_0",
-        "/decoder/Where_12_output_0",
+    block_outputs = (
+        "v00711", "v00956", "v01201", "v01446", "v01691", "v01936",
+        "v02181", "v02426", "v02671", "v02916", "v03161", "v03406",
+        "v03651", "v03896", "v04141", "v04386", "v04631", "v04876",
+        "v05121", "v05366", "v05611", "v05856", "v06101", "v06346",
     )
+    if stages * blocks_per_stage != len(block_outputs):
+        raise ValueError("release alignment supports exactly 24 decoder blocks")
+
+    points = [
+        _point("normalized.last_local", "v96589", "last_local_nchw"),
+        _point("tsp.output", "v00314"),
+        _point("history.sanitized", "v00363"),
+        _point("patch.conv", "v00366"),
+        _point("patch.norm", "v00391"),
+        _point("static.conv", "v00392"),
+        _point("static.norm", "v00417"),
+        _point("tokens.patch_plus_static", "v00418"),
+        _point("time.condition", "v00466"),
+    ]
     for stage in range(stages):
         for block in range(blocks_per_stage):
             prefix = f"block.{stage}.{block}"
-            onnx_prefix = f"/decoder/layers.{stage}/blocks.{block}"
-            points.extend(
-                (
-                    _point(f"{prefix}.norm1", f"{onnx_prefix}/norm1/Mul_1_output_0"),
-                    _point(f"{prefix}.wq", f"{onnx_prefix}/attn/wq/MatMul_output_0"),
-                    _point(f"{prefix}.wk", f"{onnx_prefix}/attn/wk/MatMul_output_0"),
-                    _point(f"{prefix}.wv", f"{onnx_prefix}/attn/wv/MatMul_output_0"),
-                    *(
-                        (
-                            _point(
-                                f"{prefix}.q_rope",
-                                f"{onnx_prefix}/attn/Reshape_5_output_0",
-                            ),
-                            _point(
-                                f"{prefix}.k_rope",
-                                f"{onnx_prefix}/attn/Reshape_6_output_0",
-                            ),
-                        )
-                        if stage == 0 and block == 0
-                        else ()
-                    ),
-                    _point(
-                        f"{prefix}.attention_context",
-                        f"{onnx_prefix}/attn/MatMul_1_output_0",
-                        "tokens_to_heads",
-                        heads,
-                        head_dim,
-                    ),
-                    _point(f"{prefix}.wo", f"{onnx_prefix}/attn/wo/MatMul_output_0"),
-                    _point(f"{prefix}.norm2", f"{onnx_prefix}/norm2/Mul_1_output_0"),
-                    _point(f"{prefix}.output", f"{onnx_prefix}/Add_4_output_0"),
-                )
-            )
-        points.extend(
-            (
-                _point(f"stage.{stage}.feature", f"/decoder/Add_{8 + stage * 2}_output_0"),
-                _point(f"stage.{stage}.prediction", f"/decoder/pred_layer.{stage}/Concat_output_0"),
-                _point(f"stage.{stage}.fusion", fusion_names[stage]),
-            )
-        )
+            block_index = stage * blocks_per_stage + block
+            points.append(_point(f"{prefix}.output", block_outputs[block_index]))
     points.extend(
         (
-            _point("denormalized.prediction", "onnx::Concat_8032"),
-            _point("next_history", "8051"),
+            _point("decoder.final_residual", "v06347"),
+            _point("prediction.normalized", "v06496"),
+            _point("prediction.fused", "v06539"),
+            AlignmentPoint("forecast", "denormalized.prediction", "forecast"),
+            AlignmentPoint("history", "next_history", "history"),
         )
     )
     return tuple(points)

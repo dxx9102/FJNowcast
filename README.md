@@ -26,12 +26,10 @@ nowcasting* 的工程复现骨架。仓库包含阶段 1--4 的工程组件和 t
 
 ## 安装
 
-项目环境按 `AGENT.md` 使用 Conda 管理，不创建 `venv`。目标环境定义在
-`environment.yml` 中：
+项目统一使用预先解包的 `conda-pack` 环境。开始运行前激活：
 
-```powershell
-conda env create -f environment.yml
-conda activate fjnowcast
+```sh
+source /HOME/cmafj_klli/cmafj_klli_1/HDD_POOL/dx/envs/fjnowcast/bin/activate
 ```
 
 CPU 安装不需要 CUDA。GPU 用户应按目标驱动安装匹配的 PyTorch 和 ONNX Runtime；代码
@@ -79,8 +77,11 @@ model = FuXiNowcast(tiny_config())
 output = model(history, step, hour, doy, return_aux=False)
 ```
 
-模型公共接口接收物理量；局地 8 通道在模型内部归一化，大气 70 通道不会在模型边界
-重复归一化，输出的 `prediction` 和局地 `next_history` 均恢复为物理量。
+标准 Zarr 的大气值以物理单位存储，由训练数据管线先按配置统计量标准化；环境 TP
+输入单位为毫米，使用 `log(1 + max(TP, 0))` 后再标准化。模型公共接口接收已标准化的
+大气 70 通道和物理量局地 8 通道；局地通道在模型内部标准化。输出的 `prediction` 和
+经过 TSP 整理、反标准化的局地 `next_history` 均为物理量。滚动推理直接使用模型返回的
+`next_history`，不能从原始历史帧和预测值重建。
 `ForecastOutput` 包含 `next_history [B,3,8,H,W]`、`prediction [B,1,8,H,W]` 和可选
 `tp_logits [B,11,H,W]`。`return_aux=False` 不执行 TP 辅助头。full 配置遵循发布 ONNX
 的 `[B,3,78,768,768]` 输入和两个推理输出形状；tiny 仅缩放容量和空间尺寸。
@@ -94,32 +95,35 @@ output = model(history, step, hour, doy, return_aux=False)
 ## 数据限制与复现边界
 
 论文模型接收 70 个大气通道和 8 个局地通道，历史为连续三帧，最长滚动 12 小时。
-仓库已从 `references/FuXi_Nowcast_model/running_code/sample_data/input.nc` 生成
-`configs/data/atmosphere_manifest.json`。该样例的 `data` 变量维度为
+`configs/data/atmosphere_manifest.json` 目前记录的是历史旧版样例来源；不能据此声称
+manifest 已从新版样例生成。新版样例可通过下方 `inspect_sample_channels` 示例核对并生成
+manifest。它的 `data` 变量维度为
 `(time=9, channel=78, lat=768, lon=768)`：前 70 个通道是大气输入，后 8 个依次为
 `t2m,q2m,u10m,v10m,ws,gs,cr,tp`。大气通道中的 `t2m`、`u10m`、`v10m` 和 `tp` 与局地
 通道同名；它们由位置和出现次数区分，不能按名称全局删除或去重。缺失、额外通道、错误顺序
 或错误的同名变量次数都会报错。局地归一化使用发布 initializer 中记录的统计量；大气 TP 使用
-`log1p(max(x,0))` 后再 z-score。非有限值归零，同时保留显式有效 mask。
+`log(1 + max(TP,0))` 后再 z-score。训练管线对 NaN 置零、按图中范围裁切 Inf，并保留
+finite 有效 mask。
 
-同目录中的 `mean_era5.nc` 与 `std_era5.nc` 均含 78 个 `channel` 坐标，已确认顺序与
-`input.nc` 一致。它们可作为数据准备阶段的大气统计量来源；当前
-`configs/data/default.yaml` 仍保留 `null` 路径，避免默认配置依赖被 Git 忽略的
-`references/` 目录。样例仅提供 9 个时间步且不是标准 Zarr 训练数据集，不能直接用于完整训练。
+大气原始值使用物理单位，其中 TP 是毫米。训练统计可显式来自新版 ONNX 图：配置
+`normalization.onnx_path` 后，程序按 initializer 名称 `v96583` 和 `v96585` 提取
+78 通道统计并使用前 70 通道；此选项与显式均值/标准差配置互斥。也可继续使用显式
+NetCDF、JSON、YAML 或 NPZ 统计文件。默认配置保持 `null`，不依赖 Git 忽略的
+`references/` 目录。样例只提供 9 个时次，不是标准 Zarr 训练集。
 
 ```python
 from fjnowcast.data import inspect_sample_channels
 
 manifest = inspect_sample_channels(
-    "references/FuXi_Nowcast_model/running_code/sample_data/input.nc"
+    "references/FuXi_Nowcast_v2/running_data/sample_data/input.nc"
 )
 manifest.save("configs/data/atmosphere_manifest.json")
 ```
 
-滚动接口第一次直接使用完整的 `[B,3,78,H,W]` 历史；后续每一步把对应的未来大气引导
-帧与预测局地帧拼接。`atmosphere` 参数必须提供从 `start_time + 1h` 开始的至少
-`steps` 帧序列；不足时立即报错，返回的 `final_history` 使用最后一帧未来大气和最后
-一次预测组成完整的 78 通道历史，不静默 carry-forward。
+滚动接口第一次直接使用 `[B,3,78,H,W]` 历史；之后环境窗口每步前移一帧，局地三帧状态
+直接取模型返回的 TSP 整理后 `next_history`。`atmosphere` 参数须提供从
+`start_time + 1h` 开始的至少 `steps` 帧序列；不足时立即报错。最终 `final_history` 使用
+最后一帧未来大气与最后一步模型 history。
 
 标准 Zarr 训练路径只读取一个窗口所需的动态帧。它严格校验
 `atmosphere(time,70,lat,lon)`、`local(time,8,lat,lon)` 和 `static(2,lat,lon)`，按

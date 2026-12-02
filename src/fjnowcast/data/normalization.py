@@ -9,9 +9,11 @@ from pathlib import Path
 import torch
 
 from fjnowcast.data.manifest import LOCAL_CHANNELS
+from fjnowcast.onnx_stream import extract_named_initializers
 
 LOCAL_MEAN = (293.404083, 76.365128, -0.301362, 0.219227, 0.0, 0.0, 0.0, 0.0)
 LOCAL_SCALE = (8.574564, 19.009989, 1.935705, 2.652941, 35.0, 40.0, 70.0, 100.0)
+ONNX_CLIP_LIMIT = 3.3895314e38
 
 
 def _stats_tensor(values: Sequence[float], reference: torch.Tensor) -> torch.Tensor:
@@ -91,17 +93,19 @@ class AtmosphereNormalizer:
 
     def normalize_with_mask(self, data: torch.Tensor, channel_dim: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
         finite = torch.isfinite(data)
-        safe = torch.where(finite, data, torch.zeros_like(data))
+        safe = data
         index = self.tp_index
         if index is not None:
             dim = channel_dim if channel_dim >= 0 else data.ndim + channel_dim
-            tp = safe.select(dim, index).clamp_min(0).log1p()
+            tp = safe.select(dim, index).clamp_min(0).to(torch.float64)
+            tp = torch.log(tp + 1.0).to(data.dtype)
             safe = safe.clone()
             safe.select(dim, index).copy_(tp)
         result = (safe - _broadcast_stats(_stats_tensor(self.mean, data), safe, channel_dim)) / _broadcast_stats(
             _stats_tensor(self.scale, data), safe, channel_dim
         )
-        return torch.where(finite, result, torch.zeros_like(result)), finite
+        result = torch.where(torch.isnan(result), torch.zeros_like(result), result)
+        return result.clamp(min=-ONNX_CLIP_LIMIT, max=ONNX_CLIP_LIMIT), finite
 
     def denormalize(self, data: torch.Tensor, channel_dim: int = 1) -> torch.Tensor:
         dim = channel_dim if channel_dim >= 0 else data.ndim + channel_dim
@@ -113,6 +117,28 @@ class AtmosphereNormalizer:
             tp = result.select(dim, self.tp_index).expm1().clamp_min(0)
             result.select(dim, self.tp_index).copy_(tp)
         return torch.where(torch.isfinite(result), result, torch.zeros_like(result))
+
+    @classmethod
+    def from_onnx(
+        cls,
+        path: str | Path,
+        channels: Sequence[str],
+        *,
+        mean_name: str = "v96583",
+        scale_name: str = "v96585",
+    ) -> AtmosphereNormalizer:
+        """Load the explicitly named 78-channel v2 graph stats, selecting atmosphere channels."""
+
+        if len(channels) != 70:
+            raise ValueError("ONNX atmosphere statistics require the 70-channel manifest")
+        arrays = extract_named_initializers(path, (mean_name, scale_name))
+        mean = torch.as_tensor(arrays[mean_name], dtype=torch.float32).reshape(-1)
+        scale = torch.as_tensor(arrays[scale_name], dtype=torch.float32).reshape(-1)
+        if mean.numel() != 78 or scale.numel() != 78:
+            raise ValueError("v2 ONNX mean/std initializers must each contain 78 values")
+        if not torch.isfinite(mean).all() or not torch.isfinite(scale).all() or torch.any(scale <= 0):
+            raise ValueError("v2 ONNX statistics must be finite and std must be positive")
+        return cls(mean[:70].tolist(), scale[:70].tolist(), tuple(channels))
 
     @classmethod
     def from_netcdf(cls, mean_path: str | Path, scale_path: str | Path, channels: Sequence[str]) -> AtmosphereNormalizer:

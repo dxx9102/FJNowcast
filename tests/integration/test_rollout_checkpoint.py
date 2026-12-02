@@ -61,7 +61,8 @@ def test_rollout_matches_official_history_and_future_guidance_layout() -> None:
             )
             from fjnowcast.models.nowcast import ForecastOutput
 
-            return ForecastOutput(history[:, :, 70:78].clone(), prediction, None)
+            next_history = torch.cat((history[:, -2:, 70:78], prediction), dim=1)
+            return ForecastOutput(next_history, prediction, None)
 
     store = make_synthetic_store(time_steps=15, spatial_size=8)
     history = torch.cat((store.atmosphere[:3], store.local[:3]), dim=1).unsqueeze(0)

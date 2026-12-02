@@ -13,8 +13,8 @@ channels:
   local: [t2m, q2m, u10m, v10m, ws, gs, cr, tp]
   atmosphere_manifest: configs/data/atmosphere_manifest.json
 normalization:
-  # Supply extracted archive paths explicitly for real-data preparation.  The
-  # repository does not assume that the read-only references archive is present.
+  # Select either an ONNX v2 graph or explicit mean/std statistics for real data.
+  onnx_path: null
   atmosphere_mean: null
   atmosphere_std: null
   local:

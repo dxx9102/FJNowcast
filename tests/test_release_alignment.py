@@ -221,30 +221,28 @@ def test_cuda_tf32_disabled_restores_previous_state() -> None:
 
 def test_alignment_point_mapping_is_complete_and_ordered() -> None:
     points = build_alignment_points()
-    assert len(points) == 217
-    assert len({point.name for point in points}) == 217
-    assert len({point.pytorch_key for point in points}) == 217
-    assert len({point.onnx_output_name for point in points}) == 217
+    assert len(points) == 38
+    assert len({point.name for point in points}) == 38
+    assert len({point.pytorch_key for point in points}) == 38
+    assert len({point.onnx_output_name for point in points}) == 38
     assert points[0].name == "normalized.last_local"
-    assert points[-1].name == "next_history"
-    point_names = [point.name for point in points]
-    assert point_names.index("block.0.0.wv") < point_names.index("block.0.0.q_rope")
-    assert point_names.index("block.0.0.q_rope") < point_names.index("block.0.0.k_rope")
-    assert point_names.index("block.0.0.k_rope") < point_names.index("block.0.0.attention_context")
+    assert points[-1].name == "history"
+    assert points[-2].pytorch_key == "denormalized.prediction"
+    assert points[-1].pytorch_key == "next_history"
     required = {
-        "/decoder/Add_1_output_0",
-        "/decoder/ScatterND_output_0",
-        "/decoder/const_embed/norm/Mul_2_output_0",
-        "/decoder/layers.0/blocks.0/attn/MatMul_1_output_0",
-        "/decoder/layers.0/blocks.0/attn/Reshape_5_output_0",
-        "/decoder/layers.0/blocks.0/attn/Reshape_6_output_0",
-        "/decoder/layers.3/blocks.5/norm2/Mul_1_output_0",
-        "/decoder/Where_6_output_0",
-        "/decoder/Where_12_output_0",
-        "onnx::Concat_8032",
-        "8051",
+        "v96589", "v00314", "v00363", "v00366", "v00391", "v00392",
+        "v00417", "v00418", "v00466", "v00711", "v06346", "v06347",
+        "v06496", "v06539", "forecast", "history",
     }
     assert required <= {point.onnx_output_name for point in points}
+    assert points[-5].name == "decoder.final_residual"
+    assert points[-5].onnx_output_name == "v06347"
+    assert [point.onnx_output_name for point in points[9:33]] == [
+        "v00711", "v00956", "v01201", "v01446", "v01691", "v01936",
+        "v02181", "v02426", "v02671", "v02916", "v03161", "v03406",
+        "v03651", "v03896", "v04141", "v04386", "v04631", "v04876",
+        "v05121", "v05366", "v05611", "v05856", "v06101", "v06346",
+    ]
     validate_alignment_output_names(points, {point.onnx_output_name for point in points})
     with pytest.raises(ValueError, match="missing 1 alignment outputs"):
         validate_alignment_output_names(points, {point.onnx_output_name for point in points[:-1]})
@@ -301,26 +299,6 @@ def test_compare_statistics_and_shape_mismatch_are_explicit() -> None:
     assert mapped_mismatch["diverged"] is True
 
 
-def test_rope_qk_alignment_compares_four_dimensional_token_layout() -> None:
-    points = {
-        point.name: point
-        for point in build_alignment_points()
-        if point.name in {"block.0.0.q_rope", "block.0.0.k_rope"}
-    }
-    assert points["block.0.0.q_rope"].onnx_output_name.endswith("Reshape_5_output_0")
-    assert points["block.0.0.k_rope"].onnx_output_name.endswith("Reshape_6_output_0")
-
-    for name, seed in (("block.0.0.q_rope", 11), ("block.0.0.k_rope", 12)):
-        torch.manual_seed(seed)
-        pytorch_values = torch.randn(1, 3, 4, 32, dtype=torch.float32, device="cpu")
-        onnx_values = pytorch_values.numpy().copy()
-        report = compare_alignment_point(pytorch_values, onnx_values, points[name])
-        assert report["pytorch_shape"] == [1, 3, 4, 32]
-        assert report["onnx_shape"] == [1, 3, 4, 32]
-        assert report["layout"] == "identity"
-        assert report["allclose"] is True
-
-
 def test_tiny_model_capture_contains_every_mapped_boundary() -> None:
     torch.manual_seed(41)
     config = tiny_config()
@@ -340,7 +318,7 @@ def test_tiny_model_capture_contains_every_mapped_boundary() -> None:
         model(history, step, hour, doy, capture=captures)
 
     expected_keys = {point.pytorch_key for point in points}
-    assert set(captures) == expected_keys
+    assert expected_keys <= set(captures)
     assert captures["normalized.last_local"].shape == (1, 8, 64, 64)
     assert captures["tsp.output"].shape == (3, 4, 64, 64)
     assert captures["history.sanitized"].shape == (1, 3, 78, 64, 64)
@@ -348,11 +326,11 @@ def test_tiny_model_capture_contains_every_mapped_boundary() -> None:
     assert captures["patch.norm"].shape == (1, 64, 128)
     assert captures["static.conv"].shape == (1, 128, 8, 8)
     assert captures["static.norm"].shape == (1, 64, 128)
-    assert captures["block.0.0.wq"].shape == (1, 64, 128)
-    assert captures["block.0.0.q_rope"].shape == (1, 64, 4, 32)
-    assert captures["block.0.0.k_rope"].shape == (1, 64, 4, 32)
-    assert captures["block.0.0.attention_context"].shape == (1, 64, 128)
-    assert captures["stage.0.prediction"].shape == (1, 8, 64, 64)
+    assert captures["block.0.0.output"].shape == (1, 64, 128)
+    assert captures["block.3.5.output"].shape == (1, 64, 128)
+    assert captures["decoder.final_residual"].shape == (1, 64, 128)
+    assert captures["prediction.normalized"].shape == (1, 8, 64, 64)
+    assert captures["prediction.fused"].shape == (1, 8, 64, 64)
     assert captures["denormalized.prediction"].shape == (1, 1, 8, 64, 64)
     assert captures["next_history"].shape == (1, 3, 8, 64, 64)
 

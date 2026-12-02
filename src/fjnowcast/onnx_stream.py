@@ -411,27 +411,18 @@ def _array_from_stream_record(record: Mapping[str, Any]) -> Any:
     values = np.frombuffer(record["raw"], dtype=dtype)
     return values.reshape(tuple(int(dim) for dim in record["shape"])).copy()
 
+def iter_named_initializers(path: str | Path, names: Sequence[str]) -> Iterator[tuple[str, Any]]:
+    """Yield explicitly named arrays one at a time."""
+
+    from fjnowcast.onnx_external import iter_named_initializers as _iter
+
+    yield from _iter(path, names)
+
 
 def extract_named_initializers(path: str | Path, names: Sequence[str]) -> dict[str, Any]:
     """Extract only explicitly named arrays; names are never inferred by position."""
 
-    source = Path(path)
-    requested = tuple(str(name) for name in names)
-    if source.stat().st_size >= _STREAM_THRESHOLD:
-        records = _stream_initializer_records(source, set(requested))
-        return {name: _array_from_stream_record(records[name]) for name in requested}
-    try:
-        onnx, _ = _onnx_modules()
-        from onnx import numpy_helper
-    except (ImportError, OnnxDependencyError):
-        records = _stream_initializer_records(source, set(requested))
-        return {name: _array_from_stream_record(records[name]) for name in requested}
-    model = onnx.load(str(source), load_external_data=True)
-    available = {item.name: item for item in model.graph.initializer}
-    missing = sorted(set(requested) - set(available))
-    if missing:
-        raise KeyError(f"requested initializers are missing: {missing}")
-    return {name: numpy_helper.to_array(available[name]) for name in requested}
+    return dict(iter_named_initializers(path, names))
 
 
 def extract_normalization_stats(

@@ -81,12 +81,25 @@ def extract_static_fields(onnx_path: str | Path) -> StaticFields:
 
     try:
         import onnx
-        from onnx import numpy_helper
     except ImportError as exc:
         raise RuntimeError("extract_static_fields requires the optional onnx dependency") from exc
     model = onnx.load(str(onnx_path), load_external_data=False)
-    initializers = {item.name: numpy_helper.to_array(item) for item in model.graph.initializer}
-    return extract_static_from_initializers(initializers, model_hash=model_sha256(onnx_path))
+    candidates = [
+        item.name
+        for item in model.graph.initializer
+        if len(item.dims) == 4 and tuple(item.dims[:2]) == (1, 2)
+    ]
+    if len(candidates) != 1:
+        raise ValueError(f"expected one [1,2,H,W] static initializer, found {candidates}")
+    # Import after metadata inspection to avoid a module cycle: onnx_stream
+    # imports model_sha256 from this module.
+    from fjnowcast.onnx_stream import extract_named_initializers
+
+    array = extract_named_initializers(onnx_path, candidates)[candidates[0]]
+    return extract_static_from_initializers(
+        {candidates[0]: array},
+        model_hash=model_sha256(onnx_path),
+    )
 
 
 def save_static_fields(fields: StaticFields, output_path: str | Path) -> None:

@@ -15,6 +15,7 @@ class RolloutResult:
     predictions: torch.Tensor
     final_history: torch.Tensor
     target_times: tuple[datetime, ...]
+    first_next_history: torch.Tensor
 
 
 def _as_atmosphere_batch(atmosphere: torch.Tensor, batch: int) -> torch.Tensor:
@@ -29,19 +30,13 @@ def _as_atmosphere_batch(atmosphere: torch.Tensor, batch: int) -> torch.Tensor:
 
 def _next_local_history(
     output: ForecastOutput,
-    current_full: torch.Tensor,
     *,
     batch: int,
     height: int,
     width: int,
+    device: torch.device,
 ) -> torch.Tensor:
-    """Return a complete three-frame local history ending at prediction.
-
-    ``FuXiNowcast.next_history`` is the authoritative local rolling state.
-    A small compatibility fallback keeps the previous two local frames from
-    the complete input if a test/dummy model returns a stale next-history
-    prefix; the final frame is always replaced by the current prediction.
-    """
+    """Return the model's complete three-frame local rolling state."""
 
     expected = (batch, 3, 8, height, width)
     if output.next_history.shape != expected:
@@ -51,13 +46,9 @@ def _next_local_history(
         )
     if output.next_history.dtype != torch.float32:
         raise TypeError("model next_history must use torch.float32")
-    if output.next_history.device != current_full.device:
+    if output.next_history.device != device:
         raise ValueError("model next_history must be on the same device as history")
-    previous_local = output.next_history[:, :-1]
-    complete_previous = current_full[:, -2:, 70:78]
-    if not torch.allclose(previous_local, complete_previous, rtol=1e-5, atol=1e-6):
-        previous_local = complete_previous
-    return torch.cat((previous_local, output.prediction[:, 0:1]), dim=1)
+    return output.next_history
 
 
 def rollout(
@@ -97,6 +88,7 @@ def rollout(
     current_full = history
     final_history = history
     predictions = []
+    first_next_history: torch.Tensor | None = None
     target_times = []
     with torch.no_grad():
         for lead in range(steps):
@@ -117,11 +109,13 @@ def rollout(
                 raise ValueError("model prediction must be on the same device as history")
             next_local = _next_local_history(
                 output,
-                current_full,
                 batch=batch,
                 height=height,
                 width=width,
+                device=history.device,
             )
+            if first_next_history is None:
+                first_next_history = next_local
             predictions.append(output.prediction[:, 0])
             # Future guidance is commonly kept on CPU for a full 12-step
             # rollout.  Transfer only the frame consumed by this lead; the
@@ -135,4 +129,7 @@ def rollout(
             final_history = current_full
             target_times.append(target_time)
 
-    return RolloutResult(torch.stack(predictions, dim=1), final_history, tuple(target_times))
+    assert first_next_history is not None
+    return RolloutResult(
+        torch.stack(predictions, dim=1), final_history, tuple(target_times), first_next_history
+    )

@@ -138,34 +138,31 @@ class TimeEmbedding(nn.Module):
         embed_dim: int,
         encoding_dim: int | None = None,
         *,
-        bias: nn.Parameter | None = None,
+        shared_bias: bool = False,
         encoding: str | None = None,
     ) -> None:
         super().__init__()
         encoding_dim = encoding_dim or max(2, embed_dim // 4)
         if encoding is None:
-            # ``FuXiDecoder`` identifies the shared-bias embeddings as hour/doy.
+            # Shared-bias embeddings use the hour/day Fourier encoding.
             # Keep that construction contract while permitting explicit choice.
-            encoding = "fourier" if bias is not None else "exponential"
+            encoding = "fourier" if shared_bias else "exponential"
         self.encoding = SinusoidalTimeEncoding(encoding_dim, encoding)
         self.mlp = nn.Sequential(
             nn.Linear(encoding_dim, embed_dim),
             nn.SiLU(),
-            nn.Linear(embed_dim, embed_dim, bias=bias is None),
+            nn.Linear(embed_dim, embed_dim, bias=not shared_bias),
         )
-        if bias is not None:
-            # ONNX exports hour/doy's final bias through Identity nodes tied to
-            # step_embed.mlp.2.bias.  Keep the tie explicit without inventing two
-            # additional independent initializers.
-            # Bypass ``nn.Module.__setattr__`` so this reference does not become
-            # a second state-dict entry.  The owning step embedding remains the
-            # sole serialized parameter, matching ONNX Identity_0/Identity_1.
-            object.__setattr__(self, "_shared_bias_ref", bias)
+        self.shared_bias = shared_bias
 
-    def forward(self, value: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, value: torch.Tensor, *, shared_bias_value: torch.Tensor | None = None
+    ) -> torch.Tensor:
         result = self.mlp(self.encoding(value))
-        if hasattr(self, "_shared_bias_ref"):
-            result = result + self._shared_bias_ref
+        if self.shared_bias:
+            if shared_bias_value is None:
+                raise ValueError("shared time embedding requires its owner bias")
+            result = result + shared_bias_value
         return result
 
 
@@ -175,11 +172,16 @@ class TimeCondition(nn.Module):
     def __init__(self, embed_dim: int) -> None:
         super().__init__()
         self.step_embed = TimeEmbedding(embed_dim)
-        self.hour_embed = TimeEmbedding(embed_dim, bias=self.step_embed.mlp[2].bias)
-        self.doy_embed = TimeEmbedding(embed_dim, bias=self.step_embed.mlp[2].bias)
+        self.hour_embed = TimeEmbedding(embed_dim, shared_bias=True)
+        self.doy_embed = TimeEmbedding(embed_dim, shared_bias=True)
 
     def forward(self, step: torch.Tensor, hour: torch.Tensor, doy: torch.Tensor) -> torch.Tensor:
-        return self.step_embed(step) + self.hour_embed(hour) + self.doy_embed(doy)
+        bias = self.step_embed.mlp[2].bias
+        return (
+            self.step_embed(step)
+            + self.hour_embed(hour, shared_bias_value=bias)
+            + self.doy_embed(doy, shared_bias_value=bias)
+        )
 
 
 class GEGLU(nn.Module):

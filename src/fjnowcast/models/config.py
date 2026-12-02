@@ -30,8 +30,8 @@ class ModelConfig:
             raise ValueError("the public nowcast contract requires 3, 78, and 8 channels")
         if self.input_size % self.patch_size:
             raise ValueError("input_size must be divisible by patch_size")
-        if self.stages != 4 or self.tsp_kernel != 15 or self.tp_classes != 11:
-            raise ValueError("the documented architecture requires four stages, TSP 15, and 11 TP classes")
+        if self.stages != 4 or self.blocks_per_stage != 6 or self.tsp_kernel != 15 or self.tp_classes != 11:
+            raise ValueError("the documented architecture requires 24 blocks, TSP 15, and 11 TP classes")
         if self.embed_dim <= 0 or self.blocks_per_stage <= 0 or self.attention_heads <= 0:
             raise ValueError("model dimensions must be positive")
         if self.head_dim <= 0 or self.swiglu_hidden_dim <= 0:
@@ -60,7 +60,7 @@ class ModelConfig:
 
 
 def tiny_config() -> ModelConfig:
-    return ModelConfig("tiny", 64, 3, 78, 8, 8, 128, 4, 1, 4, 32, 256)
+    return ModelConfig("tiny", 64, 3, 78, 8, 8, 128, 4, 6, 4, 32, 256)
 
 
 def full_config() -> ModelConfig:

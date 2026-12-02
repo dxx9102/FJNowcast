@@ -102,12 +102,37 @@ def run_alignment(
     reason = alignment_skip_reason(model_name, device, runtime_available=True)
     if reason is not None:
         return {"skipped": True, "reason": reason}
-    torch_output = model(inputs["input"], inputs["step"], inputs["hour"], inputs["doy"], return_aux=False)
-    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    feed = {name: value.detach().cpu().numpy() for name, value in inputs.items()}
-    onnx_outputs = session.run(None, feed)
+    # Keep imports local: release_sample depends on the mapping and stream
+    # helpers re-exported by this facade.
+    from fjnowcast.release_sample import adapt_release_input, load_release_statistics
+
+    mean, std = load_release_statistics(onnx_path)
+    raw_input = inputs["input"]
+    adapted_input = adapt_release_input(raw_input, mean, std)
+    torch_input = adapted_input.to(device)
+    torch_output = model(
+        torch_input,
+        inputs["step"].to(device),
+        inputs["hour"].to(device),
+        inputs["doy"].to(device),
+        return_aux=False,
+    )
+    if model_name == "full":
+        from fjnowcast.onnx_runtime import create_onnx_cuda_session
+
+        session = create_onnx_cuda_session(onnx_path, purpose="full-model ONNX alignment")
+    else:
+        session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    feed = {
+        "input": raw_input.detach().cpu().numpy(),
+        **{
+            name: inputs[name].detach().cpu().numpy()
+            for name in ("step", "hour", "doy")
+        },
+    }
+    onnx_outputs = session.run(["forecast", "history"], feed)
     return compare_outputs(
-        (torch_output.next_history, torch_output.prediction),
+        (torch_output.prediction, torch_output.next_history),
         onnx_outputs,
         atol=atol,
         rtol=rtol,

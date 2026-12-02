@@ -14,7 +14,6 @@ from collections.abc import Iterator, MutableMapping, Sequence
 from contextlib import contextmanager
 from datetime import timezone
 from pathlib import Path
-from types import MethodType
 from typing import Any
 
 import numpy as np
@@ -39,10 +38,8 @@ from fjnowcast.release_alignment_metrics import (
     write_alignment_report,
 )
 from fjnowcast.release_sample import (
-    DEFAULT_MEAN_PATH,
     DEFAULT_ONNX_PATH,
     DEFAULT_SAMPLE_PATH,
-    DEFAULT_STD_PATH,
     ReleaseSample,
     load_release_sample,
 )
@@ -58,7 +55,7 @@ def _store(captures: MutableMapping[str, torch.Tensor], key: str, value: torch.T
 def _capture_hooks(
     model: FuXiNowcast, captures: MutableMapping[str, torch.Tensor]
 ) -> Iterator[None]:
-    """Capture every required module boundary except attention score tensors."""
+    """Capture convolution outputs that are not exposed by model capture keys."""
 
     handles = [
         model.decoder.patch_embed.input_proj.register_forward_hook(
@@ -68,52 +65,11 @@ def _capture_hooks(
             lambda _module, _inputs, output: _store(captures, "static.conv", output)
         ),
     ]
-    rope_methods = []
-    for stage_index, layer in enumerate(model.decoder.layers):
-        for block_index, block in enumerate(layer.blocks):
-            prefix = f"block.{stage_index}.{block_index}"
-            if stage_index == 0 and block_index == 0:
-                original_apply_rope = block.attn._apply_rope
-                rope_call = 0
-
-                def capture_rope(attention: Any, values: torch.Tensor) -> torch.Tensor:
-                    nonlocal rope_call
-                    rotated = original_apply_rope(values)
-                    key = "block.0.0.q_rope" if rope_call == 0 else "block.0.0.k_rope"
-                    _store(captures, key, rotated)
-                    rope_call += 1
-                    return rotated
-
-                block.attn._apply_rope = MethodType(capture_rope, block.attn)
-                rope_methods.append(block.attn)
-            modules = {
-                "norm1": block.norm1,
-                "wq": block.attn.wq,
-                "wk": block.attn.wk,
-                "wv": block.attn.wv,
-                "wo": block.attn.wo,
-                "norm2": block.norm2,
-            }
-            for suffix, module in modules.items():
-                key = f"{prefix}.{suffix}"
-                handles.append(
-                    module.register_forward_hook(
-                        lambda _module, _inputs, output, key=key: _store(captures, key, output)
-                    )
-                )
-            context_key = f"{prefix}.attention_context"
-            handles.append(
-                block.attn.wo.register_forward_pre_hook(
-                    lambda _module, inputs, key=context_key: _store(captures, key, inputs[0])
-                )
-            )
     try:
         yield
     finally:
         for handle in handles:
             handle.remove()
-        for attention in rope_methods:
-            del attention._apply_rope
 
 
 def _resolve_cuda_device(device: torch.device | str | None) -> torch.device:
@@ -203,8 +159,6 @@ def run_release_layerwise_alignment(
     sample: ReleaseSample | str | Path | None = None,
     onnx_path: str | Path = DEFAULT_ONNX_PATH,
     *,
-    mean_path: str | Path = DEFAULT_MEAN_PATH,
-    std_path: str | Path = DEFAULT_STD_PATH,
     device: torch.device | str | None = None,
     atol: float = 1e-4,
     rtol: float = 1e-4,
@@ -213,11 +167,11 @@ def run_release_layerwise_alignment(
 
     resolved_device = _resolve_cuda_device(device)
     if sample is None:
-        release_sample = load_release_sample(DEFAULT_SAMPLE_PATH, mean_path=mean_path, std_path=std_path)
+        release_sample = load_release_sample(DEFAULT_SAMPLE_PATH, onnx_path=onnx_path)
     elif isinstance(sample, ReleaseSample):
         release_sample = sample
     else:
-        release_sample = load_release_sample(sample, mean_path=mean_path, std_path=std_path)
+        release_sample = load_release_sample(sample, onnx_path=onnx_path)
     config = full_config()
     points = build_alignment_points(
         stages=config.stages,
@@ -296,8 +250,6 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifact-dir", type=Path, default=DEFAULT_ARTIFACT_DIR)
     parser.add_argument("--sample-path", type=Path, default=DEFAULT_SAMPLE_PATH)
-    parser.add_argument("--mean-path", type=Path, default=DEFAULT_MEAN_PATH)
-    parser.add_argument("--std-path", type=Path, default=DEFAULT_STD_PATH)
     parser.add_argument("--onnx-path", type=Path, default=DEFAULT_ONNX_PATH)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--atol", type=float, default=1e-4)
@@ -310,8 +262,6 @@ def main() -> int:
     report = run_release_layerwise_alignment(
         args.sample_path,
         args.onnx_path,
-        mean_path=args.mean_path,
-        std_path=args.std_path,
         device=args.device,
         atol=args.atol,
         rtol=args.rtol,

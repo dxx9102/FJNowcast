@@ -8,6 +8,7 @@ import torch
 import fjnowcast.release_sample as release_sample_module
 from fjnowcast.models import FuXiNowcast, tiny_config
 from fjnowcast.models.components import GEGLU, TSP, SwiGLU
+from fjnowcast.models.nowcast import ForecastOutput
 from fjnowcast.plotting import (
     PAPER_RAIN_BOUNDARIES,
     PAPER_RAIN_COLORS,
@@ -16,6 +17,7 @@ from fjnowcast.plotting import (
     save_cr_comparison_plot,
 )
 from fjnowcast.release_sample import adapt_release_input, validate_release_times
+from fjnowcast.rollout import rollout
 
 
 def test_geglu_uses_exact_gelu_and_keeps_legacy_alias() -> None:
@@ -62,7 +64,7 @@ def test_tsp_matches_release_onnx_formula_and_keeps_kernel_out_of_state_dict() -
     assert not any(key.startswith("decoder.tsp.") for key in model.state_dict())
 
 
-def test_release_adapter_scales_atmosphere_tp_by_1000_before_log1p() -> None:
+def test_release_adapter_uses_mm_tp_and_preserves_physical_local_fields() -> None:
     raw = torch.zeros(2, 78, 2, 3)
     raw[:, 0] = 10.0
     raw[:, 69] = 0.003
@@ -71,8 +73,33 @@ def test_release_adapter_scales_atmosphere_tp_by_1000_before_log1p() -> None:
     std = torch.ones(78)
     adapted = adapt_release_input(raw, mean, std)
     assert torch.allclose(adapted[:, 0], torch.tensor(10.0))
-    assert torch.allclose(adapted[:, 69], torch.log1p(torch.tensor(3.0)))
+    assert torch.allclose(adapted[:, 69], torch.log(torch.tensor(1.003)))
     assert torch.equal(adapted[:, 70:], raw[:, 70:])
+
+
+def test_release_adapter_matches_graph_nan_inf_and_clip_semantics() -> None:
+    raw = torch.zeros((1, 78, 1, 5), dtype=torch.float32)
+    raw[:, 69, 0] = torch.tensor([-1.0, 0.0, 0.001, float("inf"), float("nan")])
+    raw[:, 0, 0, 0] = float("nan")
+    raw[:, 1, 0, 0] = float("inf")
+    adapted = adapt_release_input(raw, torch.zeros(78), torch.ones(78))
+    expected_tp = torch.tensor([0.0, 0.0, torch.log(torch.tensor(1.001)).item(), release_sample_module.ONNX_CLIP_LIMIT, 0.0])
+    torch.testing.assert_close(adapted[0, 69, 0], expected_tp)
+    assert adapted[0, 0, 0, 0] == 0
+    assert adapted[0, 1, 0, 0] == torch.tensor(release_sample_module.ONNX_CLIP_LIMIT)
+
+
+def test_named_release_statistics_use_explicit_initializer_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    names: list[str] = []
+
+    def extract(_path, requested):
+        names.extend(requested)
+        return {requested[0]: np.zeros((1, 1, 78, 1, 1)), requested[1]: np.ones((1, 1, 78, 1, 1))}
+
+    monkeypatch.setattr(release_sample_module, "extract_named_initializers", extract)
+    mean, std = release_sample_module.load_release_statistics("model.onnx")
+    assert names == ["v96583", "v96585"]
+    assert mean.shape == std.shape == (78,)
 
 
 def test_paper_color_scale_and_png_generation(tmp_path: Path) -> None:
@@ -154,27 +181,27 @@ def test_onnx_rollout_updates_future_atmosphere_and_step_conditions() -> None:
         def __init__(self) -> None:
             self.calls: list[dict[str, np.ndarray]] = []
 
-        def run(self, _output_names: None, values: dict[str, np.ndarray]):
+        def run(self, output_names: list[str], values: dict[str, np.ndarray]):
+            assert output_names == ["forecast", "history"]
             self.calls.append({key: value.copy() for key, value in values.items()})
             step = int(values["step"][0])
             prediction = np.full((1, 1, 8, 2, 3), float(step + 1), dtype=np.float32)
-            next_history = np.zeros((1, 3, 8, 2, 3), dtype=np.float32)
-            next_history[:, -1] = prediction[:, 0]
-            return next_history, prediction
+            next_history = np.full((1, 3, 8, 2, 3), float(step + 10), dtype=np.float32)
+            return prediction, next_history
 
-    raw_history = np.zeros((1, 3, 78, 2, 3), dtype=np.float32)
-    raw_history[:, 0] = 1.0
-    raw_history[:, 1] = 2.0
-    raw_history[:, 2] = 3.0
-    future_atmosphere = np.zeros((1, 3, 70, 2, 3), dtype=np.float32)
-    for step in range(3):
-        future_atmosphere[:, step] = 100.0 + step
+    local_history = np.zeros((1, 3, 8, 2, 3), dtype=np.float32)
+    local_history[:, 0] = 1.0
+    local_history[:, 1] = 2.0
+    local_history[:, 2] = 3.0
+    atmosphere_window = np.zeros((1, 5, 70, 2, 3), dtype=np.float32)
+    for frame in range(5):
+        atmosphere_window[:, frame] = 100.0 + frame
     session = FakeSession()
 
     predictions, next_history = release_sample_module._run_onnx_rollout_session(
         session,
-        raw_history,
-        future_atmosphere,
+        local_history,
+        atmosphere_window,
         start_time=datetime(2025, 6, 16, 23, tzinfo=timezone.utc),
         steps=3,
     )
@@ -195,13 +222,34 @@ def test_onnx_rollout_updates_future_atmosphere_and_step_conditions() -> None:
         [[167.0 / 365.0], [168.0 / 365.0], [168.0 / 365.0]],
     )
 
-    np.testing.assert_array_equal(session.calls[1]["input"][:, 0], raw_history[:, 1])
-    np.testing.assert_array_equal(session.calls[1]["input"][:, 1], raw_history[:, 2])
-    np.testing.assert_array_equal(session.calls[1]["input"][:, 2, :70], future_atmosphere[:, 0])
-    np.testing.assert_array_equal(session.calls[1]["input"][:, 2, 70:], predictions[:, 0])
+    np.testing.assert_array_equal(session.calls[0]["input"][:, :, :70], atmosphere_window[:, :3])
+    np.testing.assert_array_equal(session.calls[0]["input"][:, :, 70:], local_history)
+    for step in (1, 2):
+        np.testing.assert_array_equal(
+            session.calls[step]["input"][:, :, :70], atmosphere_window[:, step : step + 3]
+        )
+        np.testing.assert_array_equal(
+            session.calls[step]["input"][:, :, 70:],
+            np.full((1, 3, 8, 2, 3), float(step + 9), dtype=np.float32),
+        )
 
-    np.testing.assert_array_equal(session.calls[2]["input"][:, 0], raw_history[:, 2])
-    np.testing.assert_array_equal(session.calls[2]["input"][:, 1, :70], future_atmosphere[:, 0])
-    np.testing.assert_array_equal(session.calls[2]["input"][:, 1, 70:], predictions[:, 0])
-    np.testing.assert_array_equal(session.calls[2]["input"][:, 2, :70], future_atmosphere[:, 1])
-    np.testing.assert_array_equal(session.calls[2]["input"][:, 2, 70:], predictions[:, 1])
+
+def test_rollout_uses_model_returned_history_without_reconstructing_it() -> None:
+    class HistoryModel(torch.nn.Module):
+        def forward(self, history, *_args, **_kwargs):
+            batch, _, _, height, width = history.shape
+            prediction = history.new_full((batch, 1, 8, height, width), 9.0)
+            next_history = history.new_full((batch, 3, 8, height, width), 4.0)
+            return ForecastOutput(next_history=next_history, prediction=prediction, tp_logits=None)
+
+    history = torch.zeros((1, 3, 78, 2, 3), dtype=torch.float32)
+    atmosphere = torch.zeros((1, 1, 70, 2, 3), dtype=torch.float32)
+    result = rollout(
+        HistoryModel(),
+        history,
+        atmosphere,
+        start_time=datetime(2025, 6, 16, 9, tzinfo=timezone.utc),
+        steps=1,
+    )
+    assert torch.all(result.final_history[:, :, 70:] == 4.0)
+    assert torch.all(result.first_next_history == 4.0)

@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 import torch
@@ -84,6 +85,62 @@ def test_atmosphere_tp_uses_log1p() -> None:
     normalized = normalizer.normalize(values)
     assert torch.allclose(normalized[:, -1], torch.log1p(torch.tensor(3.0)))
     assert torch.allclose(normalizer.denormalize(normalized)[:, -1], values[:, -1])
+
+
+def test_atmosphere_tp_matches_graph_float64_log_nan_inf_and_clip() -> None:
+    channels = tuple(f"channel_{index}" for index in range(70))[:-1] + ("tp",)
+    normalizer = AtmosphereNormalizer([0.0] * 70, [1.0] * 70, channels)
+    values = torch.zeros((1, 70, 1, 5), dtype=torch.float32)
+    values[:, -1] = torch.tensor([-1.0, 0.001, float("nan"), float("inf"), float("-inf")])
+    values[:, 0, :, 2] = float("nan")
+    values[:, 1, :, 2] = float("inf")
+    normalized, valid = normalizer.normalize_with_mask(values)
+    expected_log = torch.log(torch.tensor(1.001, dtype=torch.float64)).float()
+    torch.testing.assert_close(normalized[0, -1, 0], torch.tensor([0.0, expected_log, 0.0, 3.3895314e38, 0.0]))
+    assert normalized[0, 0, 0, 2] == 0
+    assert normalized[0, 1, 0, 2] == torch.tensor(3.3895314e38)
+    assert not valid[0, -1, 0, 2]
+    assert not valid[0, -1, 0, 3]
+
+
+def test_atmosphere_normalizer_loads_named_onnx_statistics(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fjnowcast.data.normalization as normalization_module
+
+    calls = []
+    mean = torch.arange(78, dtype=torch.float32).reshape(1, 1, 78, 1, 1)
+    scale = torch.ones_like(mean) * 2
+
+    def extract(path, names):
+        calls.append((path, tuple(names)))
+        return {"v96583": mean.numpy(), "v96585": scale.numpy()}
+
+    monkeypatch.setattr(normalization_module, "extract_named_initializers", extract)
+    channels = tuple(f"atmosphere_{index}" for index in range(70))
+    normalizer = AtmosphereNormalizer.from_onnx("release.onnx", channels)
+
+    assert calls == [("release.onnx", ("v96583", "v96585"))]
+    assert normalizer.mean == tuple(float(index) for index in range(70))
+    assert normalizer.scale == (2.0,) * 70
+
+
+def test_train_normalization_onnx_path_is_exclusive(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fjnowcast.data.normalization as normalization_module
+    from fjnowcast.data.manifest import ChannelManifest
+    from fjnowcast.train import _atmosphere_normalizer
+
+    manifest_path = Path(__file__).resolve().parents[2] / "configs/data/atmosphere_manifest.json"
+    manifest = ChannelManifest.load(manifest_path)
+    monkeypatch.setattr(
+        normalization_module,
+        "extract_named_initializers",
+        lambda *_args: {"v96583": torch.zeros(78).numpy(), "v96585": torch.ones(78).numpy()},
+    )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        _atmosphere_normalizer(
+            {"normalization": {"onnx_path": "model.onnx", "atmosphere_mean": [0.0] * 70}},
+            manifest=manifest,
+            config_path=manifest_path,
+        )
 
 
 def test_synthetic_batch_contract_and_determinism() -> None:

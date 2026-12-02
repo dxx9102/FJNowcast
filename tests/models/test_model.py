@@ -1,3 +1,4 @@
+import copy
 import math
 
 import pytest
@@ -72,6 +73,7 @@ class _Passthrough(nn.Module):
 def test_config_values() -> None:
     assert full_config().attention_dim == 1008
     assert tiny_config().embed_dim == 128
+    assert sum(len(layer.blocks) for layer in FuXiNowcast(tiny_config()).decoder.layers) == 24
 
 
 def test_time_encodings_use_release_exponential_and_fourier_grids() -> None:
@@ -90,6 +92,40 @@ def test_time_encodings_use_release_exponential_and_fourier_grids() -> None:
     assert model.decoder.step_embed.encoding.encoding == "exponential"
     assert model.decoder.hour_embed.encoding.encoding == "fourier"
     assert model.decoder.doy_embed.encoding.encoding == "fourier"
+
+
+def test_shared_time_bias_tracks_owner_after_parameter_conversion() -> None:
+    future = torch.__future__
+    old_flag = future.get_overwrite_module_params_on_conversion()
+    try:
+        future.set_overwrite_module_params_on_conversion(True)
+        model = FuXiNowcast(tiny_config()).to(dtype=torch.float64)
+    finally:
+        future.set_overwrite_module_params_on_conversion(old_flag)
+
+    owner = model.decoder.step_embed.mlp[2]
+    with torch.no_grad():
+        owner.bias.fill_(0.75)
+    value = torch.tensor([0.25], dtype=torch.float64)
+    expected = model.decoder.hour_embed.mlp(model.decoder.hour_embed.encoding(value)) + owner.bias
+    actual = model.decoder.hour_embed(value, shared_bias_value=owner.bias)
+    torch.testing.assert_close(actual, expected)
+    assert not any("shared_bias" in key for key in model.state_dict())
+
+    copied = copy.deepcopy(model)
+    copied_owner = copied.decoder.step_embed.mlp[2]
+    with torch.no_grad():
+        owner.bias.fill_(0.25)
+        copied_owner.bias.fill_(1.25)
+    copied_actual = copied.decoder.hour_embed(
+        value, shared_bias_value=copied_owner.bias
+    )
+    copied_expected = (
+        copied.decoder.hour_embed.mlp(copied.decoder.hour_embed.encoding(value))
+        + copied_owner.bias
+    )
+    torch.testing.assert_close(copied_actual, copied_expected)
+    assert not torch.equal(copied_actual, model.decoder.hour_embed(value, shared_bias_value=owner.bias))
 
 
 def test_affine_layer_norm_matches_unbiased_release_reference() -> None:
@@ -319,6 +355,52 @@ def test_tiny_forward_aux_is_optional() -> None:
     assert auxiliary.tp_logits.shape == (2, 11, 64, 64)
 
 
+def test_decoder_has_one_terminal_patch_residual_head_and_fusion() -> None:
+    torch.manual_seed(20261202)
+    model = FuXiNowcast(tiny_config()).eval()
+    history = torch.randn(1, 3, 78, 64, 64)
+    conditions = [torch.zeros(1, dtype=torch.float32) for _ in range(3)]
+    capture: dict[str, torch.Tensor] = {}
+    with torch.inference_mode():
+        model(history, *conditions, capture=capture)
+
+    assert len(model.decoder.pred_layer) == 1
+    assert len(model.decoder.alpha_layer) == 1
+    assert model.decoder.alpha_layer[0].dtype == torch.float32
+    assert "decoder.final_residual" in capture
+    assert "stage.0.feature" not in capture
+    assert capture["block.3.5.output"].shape == capture["decoder.final_residual"].shape
+
+
+def test_alpha_parameter_uses_float32_independent_of_default_dtype() -> None:
+    original_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        model = FuXiNowcast(tiny_config())
+    finally:
+        torch.set_default_dtype(original_dtype)
+    assert model.decoder.alpha_layer[0].dtype == torch.float32
+
+
+def test_local_normalization_zeroes_nan_clips_infinities_and_returns_clean_history() -> None:
+    model = FuXiNowcast(tiny_config()).eval()
+    model.mean.zero_()
+    model.std.fill_(1.0)
+    history = torch.zeros(1, 3, 78, 64, 64)
+    history[0, 0, 70, 0, 0] = float("inf")
+    history[0, 1, 70, 0, 0] = float("nan")
+    history[0, 2, 70, 0, 0] = float("-inf")
+    conditions = [torch.zeros(1, dtype=torch.float32) for _ in range(3)]
+    capture: dict[str, torch.Tensor] = {}
+    with torch.inference_mode():
+        output = model(history, *conditions, capture=capture)
+
+    normalized = capture["normalized.last_local"]
+    assert torch.isclose(normalized[0, 0, 0, 0], torch.tensor(-3.3895314e38))
+    assert output.next_history[0, 0, 0, 0, 0].item() == 0.0
+    assert torch.isclose(output.next_history[0, 1, 0, 0, 0], torch.tensor(-3.3895314e38))
+
+
 def test_tsp_sanitizes_every_history_frame_before_patch_embedding() -> None:
     torch.manual_seed(20261127)
     model = FuXiNowcast(tiny_config()).eval()
@@ -339,7 +421,7 @@ def test_tsp_sanitizes_every_history_frame_before_patch_embedding() -> None:
     conditions = [torch.zeros(1, dtype=torch.float32) for _ in range(3)]
     capture: dict[str, torch.Tensor] = {}
     with torch.inference_mode():
-        model(history, *conditions, capture=capture)
+        output = model(history, *conditions, capture=capture)
 
     normalized_local = model._normalize_local(history[:, :, 70:])
     expected_tsp = torch.cat(
@@ -363,6 +445,10 @@ def test_tsp_sanitizes_every_history_frame_before_patch_embedding() -> None:
         capture["normalized.last_local"],
         normalized_local[:, -1],
     )
+    sanitized_local_history = capture["history.sanitized"].reshape(1, 3, 78, 64, 64)[
+        :, -2:, 70:78
+    ]
+    torch.testing.assert_close(output.next_history[:, :2], sanitized_local_history)
 
 
 @pytest.mark.parametrize(
@@ -414,7 +500,8 @@ def test_model_normalizes_local_inputs_and_returns_physical_outputs() -> None:
     history[:, -1, 70:] = model.local_mean[0, 0] + model.local_scale[0, 0]
     conditions = [torch.zeros(1, dtype=torch.float32) for _ in range(3)]
     output = model(history, *conditions)
-    expected = model.local_mean[0, 0] + model.local_scale[0, 0] / 16
+    gate = model.decoder.alpha_layer[0].sigmoid().reshape(1, 8, 1, 1)
+    expected = model.local_mean[0, 0] + model.local_scale[0, 0] * (1.0 - gate)
     assert torch.allclose(output.prediction[:, 0], expected, atol=1e-5)
     assert torch.allclose(output.next_history[:, -1], output.prediction[:, 0])
 

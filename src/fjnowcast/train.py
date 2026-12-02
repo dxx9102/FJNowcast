@@ -156,6 +156,24 @@ def _atmosphere_normalizer(
     normalization = data_config.get("normalization", {})
     if not isinstance(normalization, Mapping):
         raise TypeError("data.normalization must be a mapping")
+    onnx_path_value = normalization.get("onnx_path")
+    if onnx_path_value is not None:
+        competing = (
+            "atmosphere_mean", "atmosphere_std", "atmosphere_scale", "mean", "scale", "stats", "atmosphere_stats"
+        )
+        configured = [key for key in competing if normalization.get(key) is not None]
+        configured.extend(
+            key for key in ("stats", "atmosphere_stats")
+            if data_config.get(key) is not None
+        )
+        if configured:
+            raise ValueError(
+                "normalization.onnx_path is mutually exclusive with explicit atmosphere statistics: "
+                + ", ".join(configured)
+            )
+        return AtmosphereNormalizer.from_onnx(
+            _resolve_path(onnx_path_value, config_path=config_path), manifest.channels
+        )
     mean_value = normalization.get("atmosphere_mean", normalization.get("mean"))
     scale_value = normalization.get("atmosphere_std", normalization.get("atmosphere_scale", normalization.get("scale")))
     if isinstance(mean_value, (str, Path)) and isinstance(scale_value, (str, Path)):

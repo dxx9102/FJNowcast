@@ -1,11 +1,4 @@
-"""Official FuXi-Nowcast sample adapter and full-model rollout helpers.
-
-The released ONNX graph accepts raw 78-channel frames and performs the
-atmosphere normalization internally.  The project model intentionally keeps a
-different public contract: its first 70 channels are already normalized and
-its eight local channels remain physical values.  This module is the explicit
-boundary between those two contracts.
-"""
+"""FuXi-Nowcast v2 sample adapter and full-model rollout helpers."""
 
 from __future__ import annotations
 
@@ -23,16 +16,18 @@ from fjnowcast.models.config import full_config
 from fjnowcast.models.nowcast import FuXiNowcast
 from fjnowcast.onnx_mapping import WeightImportReport, import_onnx_weights
 from fjnowcast.onnx_runtime import create_onnx_cuda_session, cuda_tf32_disabled
+from fjnowcast.onnx_stream import extract_named_initializers
 from fjnowcast.rollout import RolloutResult, rollout
 
-DEFAULT_SAMPLE_PATH = Path("references/FuXi_Nowcast_model/running_code/sample_data/input.nc")
-DEFAULT_MEAN_PATH = Path("references/FuXi_Nowcast_model/running_code/sample_data/mean_era5.nc")
-DEFAULT_STD_PATH = Path("references/FuXi_Nowcast_model/running_code/sample_data/std_era5.nc")
-DEFAULT_ONNX_PATH = Path("references/FuXi_Nowcast_model/model_code/model.onnx")
+DEFAULT_SAMPLE_PATH = Path("references/FuXi_Nowcast_v2/running_data/sample_data/input.nc")
+DEFAULT_ONNX_PATH = Path("references/FuXi_Nowcast_v2/running_data/model.onnx")
 DEFAULT_ARTIFACT_DIR = Path("outputs/release_sample_rollout")
 RELEASE_CHANNELS = 78
 ATMOSPHERE_CHANNELS = 70
 LOCAL_CHANNELS = 8
+ONNX_MEAN_NAME = "v96583"
+ONNX_STD_NAME = "v96585"
+ONNX_CLIP_LIMIT = 3.3895314e38
 
 
 def validate_release_times(values: Any) -> tuple[datetime, ...]:
@@ -85,29 +80,12 @@ def _load_xarray() -> Any:
     return xr
 
 
-def _read_stats(path: str | Path, variable: str, channels: tuple[str, ...]) -> torch.Tensor:
-    xr = _load_xarray()
-    with xr.open_dataset(path) as dataset:
-        if variable not in dataset.data_vars:
-            raise ValueError(f"statistics file {path} does not contain {variable!r}")
-        if "channel" not in dataset.coords:
-            raise ValueError(f"statistics file {path} must contain a channel coordinate")
-        names = tuple(str(value) for value in dataset.channel.values.tolist())
-        if names != channels:
-            raise ValueError("statistics channel order must exactly match the official sample")
-        values = np.asarray(dataset[variable].values)
-    if values.shape != (RELEASE_CHANNELS,):
-        raise ValueError(f"statistics variable {variable!r} must have shape [78], got {values.shape}")
-    return torch.as_tensor(values, dtype=torch.float32)
-
-
 def adapt_release_input(raw: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torch.Tensor:
     """Convert raw 78-channel frames to the PyTorch model input contract.
 
-    Only the first 70 channels are normalized.  Channel 69 is the atmospheric
-    total precipitation field and follows the release graph's exact
-    ``log1p(1000 * tp)`` transform.  The trailing eight channels stay physical
-    because :class:`FuXiNowcast` normalizes them internally.
+    Only the first 70 channels are normalized here. Channel 69 is transformed
+    as ``log(1 + max(tp, 0))`` using float64 arithmetic. The trailing local
+    channels stay physical because :class:`FuXiNowcast` normalizes them.
     """
 
     if raw.ndim < 3 or raw.shape[-3] != RELEASE_CHANNELS:
@@ -120,20 +98,35 @@ def adapt_release_input(raw: torch.Tensor, mean: torch.Tensor, std: torch.Tensor
     std = std.to(device=raw.device, dtype=raw.dtype)
     leading = (slice(None),) * (raw.ndim - 3)
     atmosphere = raw[leading + (slice(None, ATMOSPHERE_CHANNELS), slice(None), slice(None))].clone()
-    atmosphere[..., 69, :, :] = torch.log1p(atmosphere[..., 69, :, :] * 1000.0)
+    tp = atmosphere[..., 69, :, :].clamp_min(0).to(torch.float64)
+    atmosphere[..., 69, :, :] = torch.log(tp + 1.0).to(raw.dtype)
     stats_shape = (1,) * (raw.ndim - 3) + (ATMOSPHERE_CHANNELS, 1, 1)
     normalized = (atmosphere - mean[:ATMOSPHERE_CHANNELS].reshape(stats_shape)) / std[
         :ATMOSPHERE_CHANNELS
     ].reshape(stats_shape)
+    normalized = torch.where(torch.isnan(normalized), torch.zeros_like(normalized), normalized)
+    normalized = normalized.clamp(min=-ONNX_CLIP_LIMIT, max=ONNX_CLIP_LIMIT)
     local = raw[leading + (slice(ATMOSPHERE_CHANNELS, None), slice(None), slice(None))]
     return torch.cat((normalized, local), dim=-3)
+
+
+def load_release_statistics(onnx_path: str | Path = DEFAULT_ONNX_PATH) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract the explicitly named 78-channel statistics from the release graph."""
+
+    arrays = extract_named_initializers(onnx_path, (ONNX_MEAN_NAME, ONNX_STD_NAME))
+    mean = np.asarray(arrays[ONNX_MEAN_NAME], dtype=np.float32).reshape(-1)
+    std = np.asarray(arrays[ONNX_STD_NAME], dtype=np.float32).reshape(-1)
+    if mean.shape != (RELEASE_CHANNELS,) or std.shape != (RELEASE_CHANNELS,):
+        raise ValueError("release ONNX mean/std initializers must each contain 78 values")
+    if not np.isfinite(mean).all() or not np.isfinite(std).all() or np.any(std <= 0):
+        raise ValueError("release ONNX mean/std initializers must be finite with positive std")
+    return torch.from_numpy(mean.copy()), torch.from_numpy(std.copy())
 
 
 def load_release_sample(
     sample_path: str | Path = DEFAULT_SAMPLE_PATH,
     *,
-    mean_path: str | Path = DEFAULT_MEAN_PATH,
-    std_path: str | Path = DEFAULT_STD_PATH,
+    onnx_path: str | Path = DEFAULT_ONNX_PATH,
 ) -> ReleaseSample:
     """Load and adapt the official nine-frame NetCDF sample."""
 
@@ -157,8 +150,7 @@ def load_release_sample(
         lat = np.asarray(dataset.lat.values)
         lon = np.asarray(dataset.lon.values)
         raw = torch.as_tensor(np.asarray(data.load().values), dtype=torch.float32)
-    mean = _read_stats(mean_path, "mean", channels)
-    std = _read_stats(std_path, "std", channels)
+    mean, std = load_release_statistics(onnx_path)
     normalized = adapt_release_input(raw, mean, std)
     return ReleaseSample(raw, normalized, times, lat, lon, channels)
 
@@ -181,50 +173,49 @@ def _onnx_condition_feed(start_time: datetime, step: int) -> dict[str, np.ndarra
 
 def _run_onnx_rollout_session(
     session: Any,
-    raw_history: np.ndarray,
-    future_atmosphere: np.ndarray,
+    local_history: np.ndarray,
+    atmosphere_window: np.ndarray,
     *,
     start_time: datetime,
     steps: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run an ONNX rollout with the release graph's autoregressive state update."""
 
-    raw_history = np.asarray(raw_history)
-    future_atmosphere = np.asarray(future_atmosphere)
-    if raw_history.ndim != 5 or raw_history.shape[0] != 1 or raw_history.shape[1] != 3:
-        raise ValueError("raw_history must have shape [1,3,78,H,W]")
-    if raw_history.shape[2] != RELEASE_CHANNELS:
-        raise ValueError(f"raw_history must contain {RELEASE_CHANNELS} channels")
-    spatial_shape = raw_history.shape[-2:]
+    local_history = np.asarray(local_history)
+    atmosphere_window = np.asarray(atmosphere_window)
+    if local_history.ndim != 5 or local_history.shape[:3] != (1, 3, LOCAL_CHANNELS):
+        raise ValueError("local_history must have shape [1,3,8,H,W]")
+    spatial_shape = local_history.shape[-2:]
     if (
-        future_atmosphere.ndim != 5
-        or future_atmosphere.shape[0] != 1
-        or future_atmosphere.shape[2] != ATMOSPHERE_CHANNELS
-        or future_atmosphere.shape[-2:] != spatial_shape
+        atmosphere_window.ndim != 5
+        or atmosphere_window.shape[0] != 1
+        or atmosphere_window.shape[2] != ATMOSPHERE_CHANNELS
+        or atmosphere_window.shape[-2:] != spatial_shape
     ):
-        raise ValueError("future_atmosphere must have shape [1,T,70,H,W] matching raw_history")
+        raise ValueError("atmosphere_window must have shape [1,T,70,H,W] matching local_history")
     if steps < 1:
         raise ValueError("steps must be positive")
-    if future_atmosphere.shape[1] < steps:
-        raise ValueError("future_atmosphere does not cover every requested rollout step")
+    if atmosphere_window.shape[1] < steps + 2:
+        raise ValueError("atmosphere_window must cover three frames for every requested step")
 
-    current = raw_history.copy()
+    current_history = local_history.copy()
     predictions = []
     first_next_history: np.ndarray | None = None
     for step in range(steps):
-        feed = {"input": current, **_onnx_condition_feed(start_time, step)}
-        outputs = session.run(None, feed)
+        env_window = atmosphere_window[:, step : step + 3]
+        feed = {
+            "input": np.concatenate((env_window, current_history), axis=2),
+            **_onnx_condition_feed(start_time, step),
+        }
+        outputs = session.run(["forecast", "history"], feed)
         if len(outputs) != 2:
-            raise RuntimeError(f"release ONNX graph must return two outputs, got {len(outputs)}")
-        next_history = np.asarray(outputs[0])
-        prediction = np.asarray(outputs[1])
-        expected_history_shape = (1, 3, LOCAL_CHANNELS, *spatial_shape)
+            raise RuntimeError(f"release ONNX graph must return forecast and history, got {len(outputs)}")
+        prediction = np.asarray(outputs[0])
+        next_history = np.asarray(outputs[1])
         expected_prediction_shape = (1, 1, LOCAL_CHANNELS, *spatial_shape)
+        expected_history_shape = (1, 3, LOCAL_CHANNELS, *spatial_shape)
         if next_history.shape != expected_history_shape:
-            raise ValueError(
-                "ONNX next history must have shape "
-                f"{expected_history_shape}, got {next_history.shape}"
-            )
+            raise ValueError(f"ONNX history must have shape {expected_history_shape}, got {next_history.shape}")
         if prediction.shape != expected_prediction_shape:
             raise ValueError(
                 "ONNX prediction must have shape "
@@ -232,14 +223,12 @@ def _run_onnx_rollout_session(
             )
         if next_history.dtype != np.float32 or prediction.dtype != np.float32:
             raise TypeError("ONNX rollout outputs must use float32")
+        if not np.isfinite(next_history).all() or not np.isfinite(prediction).all():
+            raise RuntimeError(f"release ONNX graph returned non-finite values at step {step}")
         if first_next_history is None:
             first_next_history = next_history.copy()
         predictions.append(prediction[:, 0].copy())
-        if step + 1 < steps:
-            output_concat = np.concatenate(
-                (future_atmosphere[:, step : step + 1], prediction), axis=2
-            )
-            current = np.concatenate((current[:, -2:], output_concat), axis=1)
+        current_history = next_history
 
     assert first_next_history is not None
     return np.stack(predictions, axis=1), first_next_history
@@ -265,14 +254,14 @@ def run_onnx_rollout(
         raise ValueError("official sample raw input must have shape [9,78,768,768]")
     if steps < 1 or steps > sample.raw.shape[0] - 3:
         raise ValueError("steps must be covered by the sample's future frames")
-    raw_history = sample.raw[:3].unsqueeze(0).cpu().numpy()
-    future_atmosphere = sample.raw[3 : 3 + steps, :ATMOSPHERE_CHANNELS].unsqueeze(0).cpu().numpy()
+    local_history = sample.raw[:3, ATMOSPHERE_CHANNELS:].unsqueeze(0).cpu().numpy()
+    atmosphere_window = sample.raw[: steps + 2, :ATMOSPHERE_CHANNELS].unsqueeze(0).cpu().numpy()
     session = _cuda_ort_session(onnx_path)
     try:
         predictions, next_history = _run_onnx_rollout_session(
             session,
-            raw_history,
-            future_atmosphere,
+            local_history,
+            atmosphere_window,
             start_time=sample.times[2],
             steps=steps,
         )
@@ -285,29 +274,29 @@ def run_onnx_rollout(
 
 
 def run_onnx_first_step(
-    raw_history: torch.Tensor,
+    input_window: torch.Tensor,
     onnx_path: str | Path = DEFAULT_ONNX_PATH,
     *,
     start_time: datetime,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run one raw-input ONNX step and release its CUDA session immediately."""
 
-    if raw_history.shape != (1, 3, RELEASE_CHANNELS, 768, 768):
-        raise ValueError("raw_history must have shape [1,3,78,768,768]")
+    if input_window.shape != (1, 3, RELEASE_CHANNELS, 768, 768):
+        raise ValueError("input_window must have shape [1,3,78,768,768]")
     if start_time.tzinfo is None:
         start_time = start_time.replace(tzinfo=timezone.utc)
     session = _cuda_ort_session(onnx_path)
     try:
         feed = {
-            "input": raw_history.detach().cpu().numpy(),
+            "input": input_window.detach().cpu().numpy(),
             "step": np.zeros(1, dtype=np.float32),
             "hour": np.full(1, start_time.hour / 24.0, dtype=np.float32),
             "doy": np.full(1, min(start_time.timetuple().tm_yday, 365) / 365.0, dtype=np.float32),
         }
-        outputs = session.run(None, feed)
+        outputs = session.run(["forecast", "history"], feed)
         if len(outputs) != 2:
             raise RuntimeError(f"release ONNX graph must return two outputs, got {len(outputs)}")
-        return np.asarray(outputs[0]).copy(), np.asarray(outputs[1]).copy()
+        return np.asarray(outputs[1]).copy(), np.asarray(outputs[0]).copy()
     finally:
         del session
         gc.collect()
@@ -360,15 +349,14 @@ def run_release_rollout(
 
 __all__ = [
     "DEFAULT_ARTIFACT_DIR",
-    "DEFAULT_MEAN_PATH",
     "DEFAULT_ONNX_PATH",
     "DEFAULT_SAMPLE_PATH",
-    "DEFAULT_STD_PATH",
     "OnnxRollout",
     "ReleaseRollout",
     "ReleaseSample",
     "adapt_release_input",
     "load_release_sample",
+    "load_release_statistics",
     "normalize_release_input",
     "normalize_release_sample",
     "run_onnx_first_step",

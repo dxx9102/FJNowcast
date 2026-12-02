@@ -18,10 +18,8 @@ import torch
 from fjnowcast.plotting import save_cr_comparison_plot
 from fjnowcast.release_sample import (
     DEFAULT_ARTIFACT_DIR,
-    DEFAULT_MEAN_PATH,
     DEFAULT_ONNX_PATH,
     DEFAULT_SAMPLE_PATH,
-    DEFAULT_STD_PATH,
     load_release_sample,
     run_release_rollout,
 )
@@ -35,8 +33,6 @@ from fjnowcast.release_sample import (
 def test_official_release_sample_full_rollout_and_plot() -> None:
     required = {
         "sample": DEFAULT_SAMPLE_PATH,
-        "mean": DEFAULT_MEAN_PATH,
-        "std": DEFAULT_STD_PATH,
         "onnx": DEFAULT_ONNX_PATH,
     }
     missing = [f"{name}={path}" for name, path in required.items() if not Path(path).is_file()]
@@ -54,11 +50,14 @@ def test_official_release_sample_full_rollout_and_plot() -> None:
     assert torch.isfinite(rollout.result.predictions).all()
     assert rollout.onnx_predictions.shape == (1, 6, 8, 768, 768)
     assert np.isfinite(rollout.onnx_predictions).all()
-    prediction = rollout.result.predictions[:, 0:1]
-    reconstructed_next_history = torch.cat((sample.history[:, 1:, 70:].to(prediction.device), prediction), dim=1)
-    assert np.allclose(
-        reconstructed_next_history.detach().cpu().numpy(), rollout.onnx_next_history, atol=1e-4, rtol=1e-4
+    np.testing.assert_allclose(
+        rollout.result.first_next_history.detach().cpu().numpy(),
+        rollout.onnx_next_history,
+        atol=1e-4,
+        rtol=1e-4,
+        err_msg="first-step PyTorch next_history differs from the named ONNX history output",
     )
+    prediction = rollout.result.predictions[:, 0:1]
     assert np.allclose(
         prediction.detach().cpu().numpy(), rollout.onnx_prediction, atol=1e-4, rtol=1e-4
     )
@@ -80,7 +79,7 @@ def test_official_release_sample_full_rollout_and_plot() -> None:
     )
     assert rollout.result.target_times == expected_target_times
     assert rollout.mapping.complete
-    assert len(rollout.mapping.mapped) == 311
+    assert len(rollout.mapping.mapped) == 272
     assert set(rollout.mapping.auxiliary_parameters) == {"tp_head.weight", "tp_head.bias"}
 
     artifact_dir = Path(os.environ.get("FJNOWCAST_ARTIFACT_DIR", DEFAULT_ARTIFACT_DIR))

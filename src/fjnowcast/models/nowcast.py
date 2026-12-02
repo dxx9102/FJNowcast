@@ -62,12 +62,12 @@ class FuXiDecoder(nn.Module):
         self.step_embed = TimeEmbedding(model.embed_dim)
         # The ONNX graph has Identity nodes for these two final biases.  They are
         # tied to step_embed.mlp.2.bias rather than being independent tensors.
-        self.hour_embed = TimeEmbedding(model.embed_dim, bias=self.step_embed.mlp[2].bias)
-        self.doy_embed = TimeEmbedding(model.embed_dim, bias=self.step_embed.mlp[2].bias)
+        self.hour_embed = TimeEmbedding(model.embed_dim, shared_bias=True)
+        self.doy_embed = TimeEmbedding(model.embed_dim, shared_bias=True)
         self.tsp = TSP(model.tsp_kernel)
         self.layers = nn.ModuleList([DecoderLayer(model) for _ in range(model.stages)])
         self.pred_layer = nn.ModuleList(
-            [StagePredictionHead(model.embed_dim, model.output_channels, model.patch_size) for _ in range(model.stages)]
+            [StagePredictionHead(model.embed_dim, model.output_channels, model.patch_size)]
         )
         self.alpha_layer = nn.ParameterList(
             [
@@ -77,7 +77,6 @@ class FuXiDecoder(nn.Module):
                         dtype=torch.float32,
                     )
                 )
-                for _ in range(model.stages)
             ]
         )
 
@@ -97,7 +96,7 @@ class FuXiDecoder(nn.Module):
         *,
         output_size: int,
         capture: MutableMapping[str, torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         model = self._config
         batch = network_history.shape[0]
         height = network_history.shape[-2]
@@ -150,6 +149,9 @@ class FuXiDecoder(nn.Module):
             ]
         if capture is not None:
             capture["history.sanitized"] = network_history.detach()
+        output_history = network_history.reshape(
+            batch, model.history_frames, model.input_channels, height, width
+        )[:, -2:, -model.output_channels :]
         flat_history = network_history.reshape(batch, model.history_frames * model.input_channels, height, width)
         patch_tokens = self.patch_embed(flat_history)
         static_tokens = self.const_embed(static_fields)
@@ -162,38 +164,32 @@ class FuXiDecoder(nn.Module):
             capture["tokens.patch_plus_static"] = tokens.detach()
         token_height = height // model.patch_size
         token_width = width // model.patch_size
-        condition = self.step_embed(step) + self.hour_embed(hour) + self.doy_embed(doy)
+        shared_time_bias = self.step_embed.mlp[2].bias
+        condition = (
+            self.step_embed(step)
+            + self.hour_embed(hour, shared_bias_value=shared_time_bias)
+            + self.doy_embed(doy, shared_bias_value=shared_time_bias)
+        )
         if capture is not None:
             capture["time.condition"] = condition.detach()
-        previous = local_history[:, -1]
-        final_tokens = tokens
-        for stage_index, (layer, head, alpha) in enumerate(
-            zip(self.layers, self.pred_layer, self.alpha_layer)
-        ):
+        for stage_index, layer in enumerate(self.layers):
             for block_index, block in enumerate(layer.blocks):
                 tokens = block(tokens, condition, token_height, token_width)
                 if capture is not None:
                     capture[f"block.{stage_index}.{block_index}.output"] = tokens.detach()
-            # ONNX adds the normalized patch embedding as a residual before each
-            # prediction layer (Add_8/Add_10/Add_12/Add_14).
-            stage_features = tokens + patch_tokens
-            if capture is not None:
-                capture[f"stage.{stage_index}.feature"] = stage_features.detach()
-            stage_prediction = head(
-                stage_features,
-                condition,
-                token_height,
-                token_width,
-                output_size,
-            )
-            if capture is not None:
-                capture[f"stage.{stage_index}.prediction"] = stage_prediction.detach()
-            previous = self._fuse(previous, stage_prediction, alpha)
-            if capture is not None:
-                capture[f"stage.{stage_index}.fusion"] = previous.detach()
-            tokens = stage_features
-            final_tokens = stage_features
-        return previous, final_tokens
+        # The release graph adds the normalized patch tokens once, after block 24.
+        final_tokens = tokens + patch_tokens
+        if capture is not None:
+            capture["decoder.final_residual"] = final_tokens.detach()
+        prediction = self.pred_layer[0](
+            final_tokens, condition, token_height, token_width, output_size
+        )
+        if capture is not None:
+            capture["prediction.normalized"] = prediction.detach()
+        fused = self._fuse(local_history[:, -1], prediction, self.alpha_layer[0])
+        if capture is not None:
+            capture["prediction.fused"] = fused.detach()
+        return fused, final_tokens, output_history
 
     @property
     def _config(self) -> ModelConfig:
@@ -223,7 +219,7 @@ class FuXiNowcast(nn.Module):
         # The release initializer is a [1,2,768,768] static field.  Tiny uses the
         # same interface at its reduced spatial size; callers may replace this
         # buffer with extracted ONNX values before inference.
-        self.register_buffer("const", torch.zeros(1, 2, model.input_size, model.input_size, dtype=torch.float64))
+        self.register_buffer("const", torch.zeros(1, 2, model.input_size, model.input_size, dtype=torch.float32))
         self.decoder = FuXiDecoder(model)
         self.decoder._config = model
         # TP classification is auxiliary and intentionally outside the published
@@ -291,13 +287,16 @@ class FuXiNowcast(nn.Module):
         batch = history.shape[0]
         local_history_physical = history[:, :, model.input_channels - model.output_channels :]
         local_history = self._normalize_local(local_history_physical)
+        local_history = torch.where(torch.isnan(local_history), 0.0, local_history)
+        clip_limit = 3.3895314e38
+        local_history = local_history.clamp(min=-clip_limit, max=clip_limit)
         if capture is not None:
             capture["normalized.last_local"] = local_history[:, -1].detach()
         # Atmosphere is supplied in the representation expected by the release
         # model; the eight local channels cross the explicit mean/std boundary.
         network_history = torch.cat((history[:, :, :70], local_history), dim=2)
         static_fields = self.const.to(device=history.device, dtype=history.dtype).expand(batch, -1, -1, -1)
-        prediction_normalized, final_tokens = self.decoder(
+        prediction_normalized, final_tokens, decoder_history = self.decoder(
             network_history,
             local_history,
             static_fields,
@@ -308,7 +307,8 @@ class FuXiNowcast(nn.Module):
             capture=capture,
         )
         prediction = self._denormalize_local(prediction_normalized.unsqueeze(1))
-        next_history = torch.cat((local_history_physical[:, 1:], prediction), dim=1)
+        cleaned_local_history = self._denormalize_local(decoder_history)
+        next_history = torch.cat((cleaned_local_history, prediction), dim=1)
         if capture is not None:
             capture["denormalized.prediction"] = prediction.detach()
             capture["next_history"] = next_history.detach()

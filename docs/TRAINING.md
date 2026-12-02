@@ -9,11 +9,10 @@
 
 ## 1. 环境与快速验证
 
-项目使用 Conda 管理环境。创建并激活环境后，在仓库根目录执行：
+项目使用预先解包的 `conda-pack` 环境。在仓库根目录激活环境：
 
-```powershell
-conda env create -f environment.yml
-conda activate fjnowcast
+```sh
+source /HOME/cmafj_klli/cmafj_klli_1/HDD_POOL/dx/envs/fjnowcast/bin/activate
 
 # 在 CPU 上完成一个确定性的训练步骤并写入 checkpoint。
 python -m fjnowcast.train --config configs/train/tiny.yaml --synthetic --steps 1
@@ -63,20 +62,32 @@ manifest = inspect_sample_channels("path/to/input.nc")
 manifest.save("configs/data/atmosphere_manifest.json")
 ```
 
-真实训练要求显式提供 70 个大气通道的均值和标准差。将 `configs/data/default.yaml` 中的 `normalization.atmosphere_mean` 和 `normalization.atmosphere_std` 改为对应文件路径。支持 NetCDF 均值/标准差文件对，也支持包含 `mean` 和 `scale`（或 `std`）的 JSON、YAML 或 NPZ 文件。大气 TP 通道会先执行 `log1p(max(x, 0))` 再做 z-score；其他大气通道直接 z-score。局地通道的默认统计量已经在该配置文件的 `normalization.local` 中给出。
+真实训练需要 70 个大气通道的均值和标准差。可以从发布 v2 ONNX 图按显式名称读取 78 通道 initializer 统计，再使用前 70 个大气通道：
+
+```yaml
+normalization:
+  onnx_path: references/FuXi_Nowcast_v2/running_data/model.onnx
+  atmosphere_mean: null
+  atmosphere_std: null
+```
+
+`normalization.onnx_path` 与显式均值/标准差配置互斥。也支持 NetCDF 均值/标准差文件对，以及包含 `mean` 和 `scale`（或 `std`）的 JSON、YAML 或 NPZ 文件。大气原始 TP 的单位必须是毫米，先按 `log(1 + max(TP, 0))` 变换，再按通道 z-score；其他大气通道直接 z-score。训练数据中的大气数组保留物理单位，归一化在数据管线执行。局地通道默认统计量见 `normalization.local`。
 
 同时配置实际 Zarr 路径：
 
 ```yaml
 # configs/data/default.yaml 的关键字段示例
 paths:
-  input_store: D:/fjnowcast/data/standard.zarr
+  input_store: /data/fjnowcast/standard.zarr
 normalization:
-  atmosphere_mean: D:/fjnowcast/data/mean_era5.nc
-  atmosphere_std: D:/fjnowcast/data/std_era5.nc
+  onnx_path: null  # 可选择 ONNX v2 图统计；与下方两项互斥
+  atmosphere_mean: /data/fjnowcast/mean_era5.nc
+  atmosphere_std: /data/fjnowcast/std_era5.nc
 ```
 
 训练加载器会将非有限的局地动态值置零，并通过有效掩码将相应目标像素排除在损失外；静态场的非有限值也会置零。不要在预处理时静默删除这些时次或更改通道含义。
+
+模型接口接收已经标准化的大气 70 通道和物理量局地 8 通道。训练 Zarr 的大气数组仍保存物理单位，标准化由数据管线执行；局地值在模型内部标准化。推理时必须保留模型返回的 `next_history`：它包含 TSP 整理过并反标准化的局地滚动历史，不能用原始局地帧和预测拼接替代。
 
 ### 2.3 样本筛选
 
@@ -118,7 +129,7 @@ New-Item -ItemType Directory -Force weights | Out-Null
 python -c "import lpips, torch; model = lpips.LPIPS(net='vgg', pretrained=True, pnet_rand=False, spatial=True); torch.save(model.state_dict(), 'weights/lpips-vgg-full.pt')"
 ```
 
-其中 `pnet_rand=False` 会使 torchvision 下载 ImageNet 预训练 VGG-16；未设置 `TORCH_HOME` 时，其默认缓存通常为 `%USERPROFILE%\.cache\torch\hub\checkpoints\vgg16-397923af.pth`。`lpips-vgg-full.pt` 才是需要转移到离线训练机器的完整 checkpoint。生成 checkpoint 的 `lpips` 版本应与训练环境一致，以避免 state dict 键或结构不匹配。
+其中 `pnet_rand=False` 会使 torchvision 下载 ImageNet 预训练 VGG-16；未设置 `TORCH_HOME` 时，其默认缓存通常为用户缓存目录下的 `torch/hub/checkpoints/vgg16-397923af.pth`。`lpips-vgg-full.pt` 才是需要转移到离线训练机器的完整 checkpoint。生成 checkpoint 的 `lpips` 版本应与训练环境一致，以避免 state dict 键或结构不匹配。项目运行环境按 AGENTS.md 使用打包环境；依赖变更需在该环境的来源环境中完成并重新打包。
 
 将完整 checkpoint 放到训练机器上的任意可访问目录，并在训练配置中配置路径。相对路径按照启动训练进程时的当前工作目录解析；长期实验建议使用绝对路径：
 
