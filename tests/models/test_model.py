@@ -1,5 +1,6 @@
 import copy
 import math
+from pathlib import Path
 
 import pytest
 import torch
@@ -42,11 +43,11 @@ def _rope_reference(values: torch.Tensor) -> torch.Tensor:
     head_dim = values.shape[-1]
     pair_count = head_dim // 2
     indices = torch.arange(pair_count, dtype=values.dtype, device=values.device)
-    inverse_frequencies = 10000.0 ** (-2.0 * indices / head_dim)
+    inverse_frequencies = 1.0 / (10000.0 ** (2.0 * indices / head_dim))
     positions = torch.arange(values.shape[1], dtype=values.dtype, device=values.device)
     angles = torch.outer(positions, inverse_frequencies)
-    cosine = torch.cos(angles)[None, :, None, :]
-    sine = torch.sin(angles)[None, :, None, :]
+    cosine = torch.cos(angles).to(torch.bfloat16).to(torch.float32)[None, :, None, :]
+    sine = torch.sin(angles).to(torch.bfloat16).to(torch.float32)[None, :, None, :]
     pairs = values.reshape(*values.shape[:-1], pair_count, 2)
     even = pairs[..., 0]
     odd = pairs[..., 1]
@@ -242,23 +243,145 @@ def test_rope_matches_release_first_block_constant_16_and_17_values() -> None:
         ],
         dtype=torch.float32,
         device="cpu",
-    )
+    ).to(torch.bfloat16).to(torch.float32)
     actual = rotated[0, :3, 0, :10].reshape(3, 5, 2)
-    high_position_expected = torch.tensor(
-        [
-            [0.6049519777297974, 0.7962619662284851],
-            [0.10017557442188263, -0.9949697852134705],
-            [-0.999758243560791, 0.021988453343510628],
-            [-0.9924380779266357, -0.12274624407291412],
-            [0.9764569997787476, -0.2157122790813446],
-        ],
-        dtype=torch.float32,
-        device="cpu",
-    )
+    high_indices = torch.arange(5, dtype=torch.float32)
+    high_angles = 8678.0 / (10000.0 ** (2.0 * high_indices / 42))
+    high_position_expected = torch.stack(
+        (high_angles.cos(), high_angles.sin()), dim=-1
+    ).to(torch.bfloat16).to(torch.float32)
     assert torch.equal(actual, expected)
     assert torch.equal(rotated[0, 8678, 0, :10].reshape(5, 2), high_position_expected)
     assert rotated.dtype == values.dtype
     assert rotated.device == values.device
+
+
+def test_rope_bfloat16_tables_support_long_sequence_and_backward() -> None:
+    torch.manual_seed(20261203)
+    attention = WindowSelfAttention(embed_dim=42, heads=1, head_dim=42).cpu()
+    values = torch.randn(1, 9216, 1, 42, dtype=torch.float32, device="cpu", requires_grad=True)
+    rotated = attention._apply_rope(values)
+
+    indices = torch.arange(21, dtype=torch.float32)
+    inverse_frequencies = 1.0 / (10000.0 ** (2.0 * indices / 42))
+    positions = torch.arange(9216, dtype=torch.float32)
+    angles = positions[:, None] * inverse_frequencies[None, :]
+    cosine = angles.cos().to(torch.bfloat16).to(torch.float32)
+    sine = angles.sin().to(torch.bfloat16).to(torch.float32)
+    pairs = values.reshape(1, 9216, 1, 21, 2)
+    expected = torch.stack(
+        (
+            pairs[..., 0] * cosine[None, :, None, :] - pairs[..., 1] * sine[None, :, None, :],
+            pairs[..., 0] * sine[None, :, None, :] + pairs[..., 1] * cosine[None, :, None, :],
+        ),
+        dim=-1,
+    ).reshape_as(values)
+    assert torch.equal(rotated, expected)
+    assert torch.equal(attention._rope_cosine, cosine[None, :, None, :])
+    assert torch.equal(attention._rope_sine, sine[None, :, None, :])
+    assert not any("rope" in key for key in attention.state_dict())
+    rotated.square().mean().backward()
+    assert values.grad is not None and torch.isfinite(values.grad).all()
+
+
+@pytest.mark.parametrize("sequence_length,head_dim", [(1, 2), (3, 8), (17, 42)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.bfloat16])
+def test_rope_supports_tiny_shapes_and_input_dtypes(
+    sequence_length: int, head_dim: int, dtype: torch.dtype
+) -> None:
+    torch.manual_seed(20261204)
+    attention = WindowSelfAttention(embed_dim=head_dim, heads=1, head_dim=head_dim).cpu()
+    values = torch.randn(2, sequence_length, 1, head_dim, dtype=dtype, device="cpu")
+    result = attention._apply_rope(values)
+    assert result.shape == values.shape
+    assert result.dtype == dtype
+    assert result.device == values.device
+    assert torch.isfinite(result).all()
+    assert attention._rope_cosine.shape == (1, sequence_length, 1, head_dim // 2)
+
+
+def test_rope_cache_survives_copy_and_module_dtype_conversion() -> None:
+    torch.manual_seed(20261205)
+    attention = WindowSelfAttention(embed_dim=4, heads=1, head_dim=4).cpu()
+    values = torch.randn(1, 5, 1, 4)
+    original = attention._apply_rope(values)
+    converted = copy.deepcopy(attention).to(dtype=torch.float64)
+    converted_result = converted._apply_rope(values.to(torch.float64)).float()
+    torch.testing.assert_close(converted_result, original, rtol=1e-6, atol=1e-7)
+    assert not any("rope" in key for key in converted.state_dict())
+
+
+def test_rope_cache_inference_then_training_and_half_conversion() -> None:
+    torch.manual_seed(20261203)
+    values = torch.randn(1, 9216, 1, 42)
+    attention = WindowSelfAttention(embed_dim=42, heads=1, head_dim=42).cpu()
+    with torch.inference_mode():
+        first = attention._apply_rope(values)
+    cache_snapshot = attention._rope_cosine.clone()
+    trainable_values = values.clone().requires_grad_(True)
+    attention._apply_rope(trainable_values).sum().backward()
+    assert trainable_values.grad is not None
+    assert torch.equal(attention._rope_cosine, cache_snapshot)
+    assert first.shape == values.shape
+
+    before_conversion = attention._apply_rope(values)
+    attention.half().float()
+    after_conversion = attention._apply_rope(values)
+    assert torch.equal(after_conversion, before_conversion)
+
+
+def test_rope_matches_release_first_block_onnx_subgraph() -> None:
+    reference_path = Path(__file__).parents[2] / "references/FuXi_Nowcast_v2/running_data/model.onnx"
+    if not reference_path.is_file():
+        pytest.skip("published ONNX reference is not available")
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    from onnx import TensorProto, helper
+
+    release_model = onnx.load(str(reference_path), load_external_data=False)
+    rope_nodes = [
+        node
+        for node in release_model.graph.node
+        if node.name.startswith("n00") and 267 <= int(node.name[1:]) <= 364
+    ]
+    assert [node.name for node in rope_nodes] == [
+        f"n{index:05d}" for index in range(267, 365)
+    ]
+    inputs = [
+        helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, 9216, 1, 42])
+        for name in ("v00536", "v00537")
+    ]
+    outputs = [
+        helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, 9216, 1, 42])
+        for name in ("v00625", "v00638")
+    ]
+    graph = helper.make_graph(rope_nodes, "release_first_block_rope", inputs, outputs)
+    subgraph = helper.make_model(
+        graph,
+        opset_imports=release_model.opset_import,
+        ir_version=release_model.ir_version,
+    )
+    session_options = ort.SessionOptions()
+    session_options.intra_op_num_threads = 1
+    session_options.inter_op_num_threads = 1
+    session_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    session_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    session = ort.InferenceSession(
+        subgraph.SerializeToString(),
+        sess_options=session_options,
+        providers=["CPUExecutionProvider"],
+    )
+
+    torch.manual_seed(20261203)
+    q = torch.randn(1, 9216, 1, 42, dtype=torch.float32, device="cpu")
+    k = torch.randn(1, 9216, 1, 42, dtype=torch.float32, device="cpu")
+    onnx_q, onnx_k = session.run(
+        None,
+        {"v00536": q.numpy(), "v00537": k.numpy()},
+    )
+    attention = WindowSelfAttention(embed_dim=42, heads=1, head_dim=42).cpu()
+    assert torch.equal(attention._apply_rope(q), torch.from_numpy(onnx_q))
+    assert torch.equal(attention._apply_rope(k), torch.from_numpy(onnx_k))
 
 
 def test_window_attention_scales_q_and_k_before_matmul() -> None:

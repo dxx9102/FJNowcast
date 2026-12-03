@@ -14,8 +14,10 @@ RELEASE_MODEL = Path("references/FuXi_Nowcast_v2/running_data/model.onnx")
 
 def test_tsp_uses_strict_release_greater_thresholds() -> None:
     tsp = TSP()
+    expected_thresholds = (0.30857143, 0.27, 0.5714285969734192, 0.05)
     fields = torch.zeros(1, 8, 17, 17)
-    thresholds = fields.new_tensor(TSP.thresholds)
+    thresholds = fields.new_tensor(expected_thresholds)
+    assert TSP.thresholds == expected_thresholds
     for channel, threshold in enumerate(thresholds):
         fields[:, 4 + channel, 4, 4] = threshold
         fields[:, 4 + channel, 4, 10] = threshold + 0.5

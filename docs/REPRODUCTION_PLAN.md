@@ -120,24 +120,24 @@ fused = lerp(previous, stage_prediction, gate)
 
 ### 4.4 TSP 与 ASF
 
-TSP 对 `WS/GS/CR/TP` 使用阈值掩膜和 `15 x 15` 局地窗口。发布 ONNX initializer
-中的阈值事实为：
+TSP 对 `WS/GS/CR/TP` 使用阈值掩膜和 `15 x 15` 局地窗口。当前新版
+ONNX（n00016/n00017）中的阈值为（n00016 是 `Constant` 节点，不是 initializer）：
 
 | 变量 | 归一化阈值 | 物理阈值 |
 | --- | ---: | ---: |
 | WS | 0.30857143 | 10.8 m/s |
 | GS | 0.27 | 10.8 m/s |
-| CR | 0.64285714 | 45 dBZ |
+| CR | 0.5714285969734192 | 40 dBZ |
 | TP | 0.05 | 5 mm |
 
 ONNX 使用分组 `15 x 15` 卷积展开局地窗口后做归一化和最大值归约。阈值判断对应
 `Greater`，必须是严格 `>`，不能替换为 `>=`。PyTorch 实现应保持相同的边界填充、
-阈值比较和低阈值区域处理，并将 TSP 结果回写到末帧四个严重天气局地通道后再进入
+阈值比较和低阈值区域处理，并将 TSP 结果回写到三帧历史中的四个严重天气局地通道后再进入
 patch embedding。upper/lower head 的四通道输出沿通道维拼接成 8 通道，不是空间拼接。
 
-原始论文/旧 reproduction plan 使用 `CR 40 dBZ` 的文字仍保留作记录；发布 ONNX
-initializer 是推理事实，在 ONNX 对齐和推理路径中以 `CR 45 dBZ`（归一化
-`0.64285714`）为准。
+旧版 ONNX 使用 `CR 45 dBZ`（归一化 `0.64285714`）；新版 n00016/n00017 已改为
+`CR 40 dBZ`（归一化 `0.5714285969734192`）。当前 ONNX 对齐和推理路径以新版
+40 dBZ 阈值为准，`Greater` 仍为严格 `>`。
 
 ASF 的原始初始化值为：
 

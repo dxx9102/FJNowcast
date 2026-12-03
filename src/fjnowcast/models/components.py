@@ -21,12 +21,12 @@ class TSP(nn.Module):
     """Apply the release graph's threshold-weighted local/global blend.
 
     The released ONNX graph uses ``Greater`` (strict comparison), not ``GreaterOrEqual``.
-    Its constants are approximately ``(0.30857143, 0.27, 0.64285714, 0.05)``;
+    Its constants are approximately ``(0.30857143, 0.27, 0.5714285969734192, 0.05)``;
     Thresholded values form a radial-kernel response that weights a blend between
     each original field value and that field's spatial maximum.
     """
 
-    thresholds = (0.30857143, 0.27, 0.64285714, 0.05)
+    thresholds = (0.30857143, 0.27, 0.5714285969734192, 0.05)
     channel_indices = (4, 5, 6, 7)
 
     def __init__(self, kernel_size: int = 15) -> None:
@@ -227,18 +227,50 @@ class WindowSelfAttention(nn.Module):
         self.wk = nn.Linear(embed_dim, self.attention_dim, bias=False)
         self.wv = nn.Linear(embed_dim, self.attention_dim, bias=False)
         self.wo = nn.Linear(self.attention_dim, embed_dim, bias=False)
+        self.register_buffer("_rope_cosine", torch.empty(0, dtype=torch.float32), persistent=False)
+        self.register_buffer("_rope_sine", torch.empty(0, dtype=torch.float32), persistent=False)
+
+    def _apply(self, fn, recurse: bool = True):
+        # Module conversions can round non-persistent float32 tables through a
+        # lower precision dtype. Rebuild the cache after any module conversion.
+        self._rope_cosine = torch.empty(0, dtype=torch.float32, device=self._rope_cosine.device)
+        self._rope_sine = torch.empty(0, dtype=torch.float32, device=self._rope_sine.device)
+        return super()._apply(fn, recurse=recurse)
+
+    def _rope_tables(self, sequence_length: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return cached RoPE tables with release-equivalent BF16 rounding."""
+
+        pair_count = self.head_dim // 2
+        cached_length = self._rope_cosine.shape[1] if self._rope_cosine.ndim == 4 else 0
+        if cached_length < sequence_length or self._rope_cosine.dtype != torch.float32:
+            # The release graph materializes the trigonometric tables in float32,
+            # then rounds each table through BF16 before using float32 values.
+            with torch.inference_mode(False), torch.no_grad():
+                indices = torch.arange(pair_count, dtype=torch.float32, device="cpu")
+                inverse_frequencies = 1.0 / (10000.0 ** (2.0 * indices / self.head_dim))
+                positions = torch.arange(sequence_length, dtype=torch.float32, device="cpu")
+                angles = positions[:, None] * inverse_frequencies[None, :]
+                cosine = angles.cos().to(torch.bfloat16).to(torch.float32)
+                sine = angles.sin().to(torch.bfloat16).to(torch.float32)
+                cosine = cosine[None, :, None, :].to(device=device)
+                sine = sine[None, :, None, :].to(device=device)
+            self._rope_cosine = cosine
+            self._rope_sine = sine
+        elif self._rope_cosine.device != device:
+            # Device migration occurs at most once per cached table length.
+            with torch.inference_mode(False), torch.no_grad():
+                self._rope_cosine = self._rope_cosine.to(device=device)
+                self._rope_sine = self._rope_sine.to(device=device)
+        return self._rope_cosine[:, :sequence_length], self._rope_sine[:, :sequence_length]
 
     def _apply_rope(self, values: torch.Tensor) -> torch.Tensor:
         """Rotate adjacent even/odd channels by their one-dimensional position."""
 
         sequence_length = values.shape[1]
+        cosine, sine = self._rope_tables(sequence_length, values.device)
+        cosine = cosine.to(dtype=values.dtype)
+        sine = sine.to(dtype=values.dtype)
         pair_count = self.head_dim // 2
-        indices = torch.arange(pair_count, device=values.device, dtype=values.dtype)
-        inverse_frequencies = 1.0 / (10000.0 ** (2 * indices / self.head_dim))
-        positions = torch.arange(sequence_length, device=values.device, dtype=values.dtype)
-        angles = positions[:, None] * inverse_frequencies[None, :]
-        cosine = angles.cos()[None, :, None, :]
-        sine = angles.sin()[None, :, None, :]
         pairs = values.reshape(*values.shape[:-1], pair_count, 2)
         even, odd = pairs.unbind(dim=-1)
         rotated = torch.stack(

@@ -68,6 +68,27 @@ def build_alignment_points(
         _point("tokens.patch_plus_static", "v00418"),
         _point("time.condition", "v00466"),
     ]
+    first_block = "block.0.0"
+    points.extend(
+        (
+            _point(f"{first_block}.adaln", "v00469"),
+            _point(f"{first_block}.norm1", "v00502"),
+            _point(f"{first_block}.attn.modulated", "v00505"),
+            _point(f"{first_block}.q", "v00512"),
+            _point(f"{first_block}.k", "v00513"),
+            _point(f"{first_block}.v", "v00514"),
+            _point(f"{first_block}.q.rope", "v00625"),
+            _point(f"{first_block}.k.rope", "v00638"),
+            _point(f"{first_block}.attn.context", "v00667"),
+            _point(f"{first_block}.attn.projection", "v00668"),
+            _point(f"{first_block}.attn.residual", "v00670"),
+            _point(f"{first_block}.norm2", "v00681"),
+            _point(f"{first_block}.mlp.modulated", "v00684"),
+            _point(f"{first_block}.mlp.fc1", "v00685"),
+            _point(f"{first_block}.mlp.gated", "v00708"),
+            _point(f"{first_block}.mlp.fc2", "v00709"),
+        )
+    )
     for stage in range(stages):
         for block in range(blocks_per_stage):
             prefix = f"block.{stage}.{block}"

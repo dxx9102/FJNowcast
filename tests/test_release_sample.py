@@ -31,7 +31,7 @@ def test_geglu_uses_exact_gelu_and_keeps_legacy_alias() -> None:
 
 
 def _tsp_onnx_reference(local: torch.Tensor, *, inclusive: bool = False) -> torch.Tensor:
-    thresholds = local.new_tensor((0.30857143, 0.27, 0.64285714, 0.05)).reshape(1, 4, 1, 1)
+    thresholds = local.new_tensor((0.30857143, 0.27, 0.5714285969734192, 0.05)).reshape(1, 4, 1, 1)
     selected = local[:, 4:8]
     active_mask = selected >= thresholds if inclusive else selected > thresholds
     active = torch.where(active_mask, selected, torch.zeros_like(selected))
@@ -47,9 +47,9 @@ def _tsp_onnx_reference(local: torch.Tensor, *, inclusive: bool = False) -> torc
 def test_tsp_matches_release_onnx_formula_and_keeps_kernel_out_of_state_dict() -> None:
     torch.manual_seed(19)
     local = torch.rand((2, 8, 9, 11), dtype=torch.float32, device="cpu")
-    thresholds = local.new_tensor(TSP.thresholds)
-    local[0, 4, 4, 4] = thresholds[0]
-    local[0, 4, 4, 5] = torch.nextafter(thresholds[0], torch.tensor(float("inf")))
+    first_threshold = local.new_tensor(0.30857143)
+    local[0, 4, 4, 4] = first_threshold
+    local[0, 4, 4, 5] = torch.nextafter(first_threshold, torch.tensor(float("inf")))
     tsp = TSP()
 
     kernel = tsp.radial_kernel[0, 0]
@@ -62,6 +62,35 @@ def test_tsp_matches_release_onnx_formula_and_keeps_kernel_out_of_state_dict() -
     assert "radial_kernel" not in tsp.state_dict()
     model = FuXiNowcast(tiny_config())
     assert not any(key.startswith("decoder.tsp.") for key in model.state_dict())
+
+
+def test_tsp_cr_40_dbz_threshold_boundary_and_neighborhood() -> None:
+    threshold = 0.5714285969734192
+    assert TSP.thresholds[2] == threshold
+    tsp = TSP().eval()
+    fields = torch.zeros((1, 8, 17, 17), dtype=torch.float32, device="cpu")
+    cr = fields[:, 6]
+    cr[0, 8, 8] = threshold
+    torch.testing.assert_close(tsp(fields), _tsp_onnx_reference(fields))
+    assert tsp(fields)[0, 2, 8, 8] == threshold
+
+    cr[0, 8, 8] = torch.nextafter(torch.tensor(threshold), torch.tensor(float("-inf")))
+    assert tsp(fields)[0, 2, 8, 8] == cr[0, 8, 8]
+    cr[0, 8, 8] = torch.nextafter(torch.tensor(threshold), torch.tensor(float("inf")))
+    assert tsp(fields)[0, 2, 8, 9] > 0
+
+    cr.zero_()
+    cr[0, 8, 9] = torch.nextafter(torch.tensor(threshold), torch.tensor(float("-inf")))
+    cr[0, 8, 10] = torch.nextafter(torch.tensor(threshold), torch.tensor(float("inf")))
+    torch.testing.assert_close(tsp(fields), _tsp_onnx_reference(fields))
+    assert tsp(fields)[0, 2, 8, 11] > 0
+
+    local_pixel = fields.clone()
+    local_pixel[0, 6, 8, 8] = 42.0 / 70.0
+    with_pixel = tsp(local_pixel)
+    without_pixel = tsp(torch.zeros_like(fields))
+    torch.testing.assert_close(with_pixel, _tsp_onnx_reference(local_pixel))
+    assert with_pixel[0, 2, 8, 9] > without_pixel[0, 2, 8, 9]
 
 
 def test_release_adapter_uses_mm_tp_and_preserves_physical_local_fields() -> None:

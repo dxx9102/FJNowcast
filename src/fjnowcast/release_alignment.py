@@ -51,6 +51,14 @@ def _store(captures: MutableMapping[str, torch.Tensor], key: str, value: torch.T
     captures[key] = value.detach()
 
 
+def _store_diagnostic(
+    captures: MutableMapping[str, torch.Tensor], key: str, value: torch.Tensor
+) -> None:
+    """Keep detailed first-block activations on CPU in their original dtype."""
+
+    captures[key] = value.detach().to(device="cpu")
+
+
 @contextmanager
 def _capture_hooks(
     model: FuXiNowcast, captures: MutableMapping[str, torch.Tensor]
@@ -68,6 +76,127 @@ def _capture_hooks(
     try:
         yield
     finally:
+        for handle in handles:
+            handle.remove()
+
+
+@contextmanager
+def _capture_first_block_details(
+    model: FuXiNowcast, captures: MutableMapping[str, torch.Tensor]
+) -> Iterator[None]:
+    """Temporarily expose first-block operation boundaries for this diagnostic."""
+
+    block = model.decoder.layers[0].blocks[0]
+    attention = block.attn
+    prefix = "block.0.0"
+    handles = [
+        block.adaln[1].register_forward_hook(
+            lambda _module, _inputs, output: _store_diagnostic(
+                captures, f"{prefix}.adaln", output
+            )
+        ),
+        block.norm1.register_forward_hook(
+            lambda _module, _inputs, output: _store_diagnostic(
+                captures, f"{prefix}.norm1", output
+            )
+        ),
+        attention.register_forward_pre_hook(
+            lambda _module, inputs: _store_diagnostic(
+                captures, f"{prefix}.attn.modulated", inputs[0]
+            )
+        ),
+        attention.wq.register_forward_hook(
+            lambda _module, _inputs, output: _store_diagnostic(
+                captures, f"{prefix}.q", output
+            )
+        ),
+        attention.wk.register_forward_hook(
+            lambda _module, _inputs, output: _store_diagnostic(
+                captures, f"{prefix}.k", output
+            )
+        ),
+        attention.wv.register_forward_hook(
+            lambda _module, _inputs, output: _store_diagnostic(
+                captures, f"{prefix}.v", output
+            )
+        ),
+        attention.wo.register_forward_hook(
+            lambda _module, _inputs, output: _store_diagnostic(
+                captures, f"{prefix}.attn.projection", output
+            )
+        ),
+        block.norm2.register_forward_pre_hook(
+            lambda _module, inputs: _store_diagnostic(
+                captures, f"{prefix}.attn.residual", inputs[0]
+            )
+        ),
+        block.norm2.register_forward_hook(
+            lambda _module, _inputs, output: _store_diagnostic(
+                captures, f"{prefix}.norm2", output
+            )
+        ),
+        block.mlp.fc1.register_forward_pre_hook(
+            lambda _module, inputs: _store_diagnostic(
+                captures, f"{prefix}.mlp.modulated", inputs[0]
+            )
+        ),
+        block.mlp.fc1.register_forward_hook(
+            lambda _module, _inputs, output: _store_diagnostic(
+                captures, f"{prefix}.mlp.fc1", output
+            )
+        ),
+        block.mlp.fc2.register_forward_pre_hook(
+            lambda _module, inputs: _store_diagnostic(
+                captures, f"{prefix}.mlp.gated", inputs[0]
+            )
+        ),
+        block.mlp.fc2.register_forward_hook(
+            lambda _module, _inputs, output: _store_diagnostic(
+                captures, f"{prefix}.mlp.fc2", output
+            )
+        ),
+    ]
+    attention_instance_attrs = attention.__dict__
+    had_apply_rope_override = "_apply_rope" in attention_instance_attrs
+    original_apply_rope_override = attention_instance_attrs.get("_apply_rope")
+    had_forward_override = "forward" in attention_instance_attrs
+    original_forward_override = attention_instance_attrs.get("forward")
+    original_apply_rope = attention._apply_rope
+    rope_calls = 0
+
+    def capture_rope(values: torch.Tensor) -> torch.Tensor:
+        nonlocal rope_calls
+        rotated = original_apply_rope(values)
+        key = f"{prefix}.{'q' if rope_calls == 0 else 'k'}.rope"
+        rope_calls += 1
+        _store_diagnostic(captures, key, rotated)
+        return rotated
+
+    def capture_attention(tokens: torch.Tensor, height: int, width: int) -> torch.Tensor:
+        batch, length, _ = tokens.shape
+        if length != height * width:
+            raise ValueError("token length does not match spatial dimensions")
+        query, key, value = attention._prepare_qkv(tokens)
+        scores = query @ key.transpose(-2, -1)
+        context = (scores.softmax(dim=-1) @ value).transpose(1, 2).reshape(
+            batch, length, attention.attention_dim
+        )
+        _store_diagnostic(captures, f"{prefix}.attn.context", context)
+        return attention.wo(context)
+
+    attention._apply_rope = capture_rope
+    attention.forward = capture_attention
+    try:
+        yield
+    finally:
+        if had_apply_rope_override:
+            attention._apply_rope = original_apply_rope_override
+        else:
+            del attention._apply_rope
+        if had_forward_override:
+            attention.forward = original_forward_override
+        else:
+            del attention.forward
         for handle in handles:
             handle.remove()
 
@@ -147,7 +276,11 @@ def _run_pytorch_capture(
         dtype=torch.float32,
         device=device,
     )
-    with _capture_hooks(model, captures), torch.inference_mode():
+    with (
+        _capture_hooks(model, captures),
+        _capture_first_block_details(model, captures),
+        torch.inference_mode(),
+    ):
         model(sample.history.to(device), step, hour, doy, capture=captures)
     del model
     gc.collect()

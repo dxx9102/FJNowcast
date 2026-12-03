@@ -19,6 +19,7 @@ from fjnowcast.onnx_runtime import (
 )
 from fjnowcast.release_alignment import (
     AlignmentPoint,
+    _capture_first_block_details,
     _capture_hooks,
     _onnx_cuda_providers,
     _onnx_cuda_session,
@@ -221,10 +222,10 @@ def test_cuda_tf32_disabled_restores_previous_state() -> None:
 
 def test_alignment_point_mapping_is_complete_and_ordered() -> None:
     points = build_alignment_points()
-    assert len(points) == 38
-    assert len({point.name for point in points}) == 38
-    assert len({point.pytorch_key for point in points}) == 38
-    assert len({point.onnx_output_name for point in points}) == 38
+    assert len(points) == 54
+    assert len({point.name for point in points}) == 54
+    assert len({point.pytorch_key for point in points}) == 54
+    assert len({point.onnx_output_name for point in points}) == 54
     assert points[0].name == "normalized.last_local"
     assert points[-1].name == "history"
     assert points[-2].pytorch_key == "denormalized.prediction"
@@ -237,11 +238,16 @@ def test_alignment_point_mapping_is_complete_and_ordered() -> None:
     assert required <= {point.onnx_output_name for point in points}
     assert points[-5].name == "decoder.final_residual"
     assert points[-5].onnx_output_name == "v06347"
-    assert [point.onnx_output_name for point in points[9:33]] == [
+    assert [point.onnx_output_name for point in points[25:49]] == [
         "v00711", "v00956", "v01201", "v01446", "v01691", "v01936",
         "v02181", "v02426", "v02671", "v02916", "v03161", "v03406",
         "v03651", "v03896", "v04141", "v04386", "v04631", "v04876",
         "v05121", "v05366", "v05611", "v05856", "v06101", "v06346",
+    ]
+    assert [point.onnx_output_name for point in points[9:25]] == [
+        "v00469", "v00502", "v00505", "v00512", "v00513", "v00514",
+        "v00625", "v00638", "v00667", "v00668", "v00670", "v00681",
+        "v00684", "v00685", "v00708", "v00709",
     ]
     validate_alignment_output_names(points, {point.onnx_output_name for point in points})
     with pytest.raises(ValueError, match="missing 1 alignment outputs"):
@@ -314,7 +320,11 @@ def test_tiny_model_capture_contains_every_mapped_boundary() -> None:
     step = torch.zeros(1)
     hour = torch.zeros(1)
     doy = torch.zeros(1)
-    with _capture_hooks(model, captures), torch.inference_mode():
+    with (
+        _capture_hooks(model, captures),
+        _capture_first_block_details(model, captures),
+        torch.inference_mode(),
+    ):
         model(history, step, hour, doy, capture=captures)
 
     expected_keys = {point.pytorch_key for point in points}
@@ -328,11 +338,55 @@ def test_tiny_model_capture_contains_every_mapped_boundary() -> None:
     assert captures["static.norm"].shape == (1, 64, 128)
     assert captures["block.0.0.output"].shape == (1, 64, 128)
     assert captures["block.3.5.output"].shape == (1, 64, 128)
+    assert captures["block.0.0.adaln"].shape == (1, 512)
+    assert captures["block.0.0.norm1"].shape == (1, 64, 128)
+    assert captures["block.0.0.attn.modulated"].shape == (1, 64, 128)
+    for name in ("q", "k", "v"):
+        assert captures[f"block.0.0.{name}"].shape == (1, 64, 128)
+    for name in ("q", "k"):
+        assert captures[f"block.0.0.{name}.rope"].shape == (1, 64, 4, 32)
+    assert captures["block.0.0.attn.context"].shape == (1, 64, 128)
+    assert captures["block.0.0.attn.projection"].shape == (1, 64, 128)
+    assert captures["block.0.0.attn.residual"].shape == (1, 64, 128)
+    assert captures["block.0.0.norm2"].shape == (1, 64, 128)
+    assert captures["block.0.0.mlp.modulated"].shape == (1, 64, 128)
+    assert captures["block.0.0.mlp.fc1"].shape == (1, 64, 512)
+    assert captures["block.0.0.mlp.gated"].shape == (1, 64, 256)
+    assert captures["block.0.0.mlp.fc2"].shape == (1, 64, 128)
+    first_block = model.decoder.layers[0].blocks[0]
+    assert "_apply_rope" not in first_block.attn.__dict__
+    assert "forward" not in first_block.attn.__dict__
+    assert not first_block.norm1._forward_hooks
+    assert not first_block.norm1._forward_pre_hooks
     assert captures["decoder.final_residual"].shape == (1, 64, 128)
     assert captures["prediction.normalized"].shape == (1, 8, 64, 64)
     assert captures["prediction.fused"].shape == (1, 8, 64, 64)
     assert captures["denormalized.prediction"].shape == (1, 1, 8, 64, 64)
     assert captures["next_history"].shape == (1, 3, 8, 64, 64)
+
+
+def test_first_block_capture_restores_instance_overrides_after_exception() -> None:
+    model = FuXiNowcast(tiny_config()).eval()
+    attention = model.decoder.layers[0].blocks[0].attn
+    rope_override = attention._apply_rope
+    forward_override = attention.forward
+    attention._apply_rope = rope_override
+    attention.forward = forward_override
+
+    with pytest.raises(RuntimeError, match="capture body failed"):
+        with _capture_first_block_details(model, {}):
+            assert attention._apply_rope is not rope_override
+            assert attention.forward is not forward_override
+            raise RuntimeError("capture body failed")
+
+    assert attention._apply_rope is rope_override
+    assert attention.forward is forward_override
+    first_block = model.decoder.layers[0].blocks[0]
+    assert not first_block.adaln[1]._forward_hooks
+    assert not attention._forward_hooks
+    assert not attention._forward_pre_hooks
+    assert not first_block.norm2._forward_hooks
+    assert not first_block.norm2._forward_pre_hooks
 
 
 def test_report_writer_serializes_json_and_csv(tmp_path: Path) -> None:
